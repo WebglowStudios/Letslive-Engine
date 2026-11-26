@@ -690,21 +690,28 @@ export const getBookingVoucherData = asyncHandler(async (req: Request, res: Resp
       arrival: leg.arrivalTime,
     })));
 
-  if (pdfFlights.length === 0) {
+  if (pdfFlights.length === 0 && pdfTrains.length === 0) {
     const pkgFlights = pkg?.flights || [];
-    pdfFlights = pkgFlights.filter((f: any) => f && (f.airline || f.from || f.to)).map((f: any) => ({
-      airline: f.airline || 'Flight',
-      flightNumber: f.flightNumber || f.flightNo || '',
-      pnr: f.pnr || '',
-      date: f.day ? `Day ${f.day}` : undefined,
-      from: f.from,
-      to: f.to,
-      departure: f.departure,
-      arrival: f.arrival,
-    }));
+    pkgFlights.filter((f: any) => f && (f.airline || f.from || f.to || f.flightNumber || f.flightNo)).forEach((f: any) => {
+      const entry = {
+        airline: f.airline || (f.type === 'train' ? 'Railway' : 'Flight'),
+        flightNumber: f.flightNumber || f.flightNo || '',
+        pnr: f.pnr || '',
+        date: f.day ? `Day ${f.day}` : undefined,
+        from: f.from,
+        to: f.to,
+        departure: f.departure,
+        arrival: f.arrival,
+      };
+      if (f.type === 'train') {
+        pdfTrains.push(entry);
+      } else {
+        pdfFlights.push(entry);
+      }
+    });
   }
 
-  const pdfTransports = transports.filter((t: any) => t.type !== 'flight');
+  const pdfTransports = transports.filter((t: any) => t.type !== 'flight' && t.type !== 'train');
 
   const leadCustomer = (operation.customer && operation.customer.name && operation.customer.name.trim())
     ? operation.customer

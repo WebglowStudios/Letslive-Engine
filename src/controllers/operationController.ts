@@ -812,31 +812,39 @@ export const importFromItinerary = asyncHandler(async (req: Request, res: Respon
     const transportDocs: object[] = [];
 
     // From pkg.flights[] (Custom Itinerary Flights tab & Package Flights)
-    const validFlights = (pkg.flights || []).filter((f: any) => f && (f.airline || f.from || f.to || f.flightNumber));
+    const validFlights = (pkg.flights || []).filter((f: any) => f && (f.airline || f.from || f.to || f.flightNumber || f.flightNo));
     for (const flight of validFlights) {
+      const flightNo = (flight.flightNumber || flight.flightNo || '').trim();
       const legNotes = [
-        flight.flightNumber ? `Flight: ${flight.flightNumber}` : '',
         flight.class ? `Class: ${flight.class}` : '',
         flight.notes || '',
       ].filter(Boolean).join(' · ');
 
-      const isTrain = (flight.airline || '').toLowerCase().includes('train') ||
-                      (flight.airline || '').toLowerCase().includes('rail') ||
-                      (flight.airline || '').toLowerCase().includes('express') ||
-                      (flight.notes || '').toLowerCase().includes('train') ||
-                      (flight.notes || '').toLowerCase().includes('rail') ||
-                      (flight.flightNumber || '').toLowerCase().includes('train');
+      const isTrain = flight.type === 'train' || (
+        flight.type !== 'flight' && (
+          (flight.airline || '').toLowerCase().includes('train') ||
+          (flight.airline || '').toLowerCase().includes('rail') ||
+          (flight.airline || '').toLowerCase().includes('express') ||
+          (flight.notes || '').toLowerCase().includes('train') ||
+          (flight.notes || '').toLowerCase().includes('rail') ||
+          flightNo.toLowerCase().includes('train')
+        )
+      );
 
       const mappedType = isTrain ? 'train' : 'flight';
-      const defaultTitle = isTrain 
-        ? (flight.airline ? (flight.airline.toLowerCase().includes('train') || flight.airline.toLowerCase().includes('express') ? flight.airline : `${flight.airline} Train`) : 'Train Journey')
-        : (flight.airline ? `${flight.airline} Flight` : (flight.flightNumber ? `Flight ${flight.flightNumber}` : 'Flight'));
+      const carrierName = (flight.airline || '').trim();
+      const defaultTitle = isTrain
+        ? (carrierName ? (carrierName.toLowerCase().includes('train') || carrierName.toLowerCase().includes('express') ? carrierName : `${carrierName} Train`) : 'Train Journey')
+        : (carrierName ? `${carrierName} Flight` : (flightNo ? `Flight ${flightNo}` : 'Flight'));
 
       transportDocs.push({
         operation: opId,
         type: mappedType,
         title: defaultTitle,
-        vendorName: flight.airline || '',
+        airline: carrierName,
+        flightNumber: flightNo,
+        pnr: flight.pnr || '',
+        vendorName: '',
         vendorContact: '',
         vendorEmail: '',
         vendorCost: 0,
@@ -844,15 +852,17 @@ export const importFromItinerary = asyncHandler(async (req: Request, res: Respon
         paymentStatus: 'pending',
         remarks: '',
         legs: [{
-          from:        flight.from || '',
-          to:          flight.to || '',
-          date:        computeDate(flight.day),
-          tripDay:     flight.day ? `Day ${flight.day}` : '',
-          vehicleType: isTrain ? 'Train' : 'Flight',
-          notes:       legNotes,
-          pnr:         flight.pnr || '',
+          from:          flight.from || '',
+          to:            flight.to || '',
+          date:          computeDate(flight.day),
+          tripDay:       flight.day ? `Day ${flight.day}` : '',
+          vehicleType:   isTrain ? 'Train' : 'Flight',
+          airline:       carrierName,
+          flightNumber:  flightNo,
+          notes:         legNotes,
+          pnr:           flight.pnr || '',
           departureTime: flight.departure || '',
-          arrivalTime: flight.arrival || '',
+          arrivalTime:   flight.arrival || '',
         }],
       });
     }
