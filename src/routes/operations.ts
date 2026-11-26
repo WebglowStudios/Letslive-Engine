@@ -1,7 +1,7 @@
 import { Router } from 'express';
-import { protect, requirePermission } from '../middleware/auth.js';
+import { protect, requirePermission, managerOnly } from '../middleware/auth.js';
 import {
-  getOperations, getOperationById, createOperation, updateOperation, deleteOperation, groupServices, ungroupServices, recalculateOperation, syncOperationPricing, importFromItinerary,
+  getOperations, getOperationById, createOperation, updateOperation, updateOperationDates, deleteOperation, groupServices, ungroupServices, recalculateOperation, syncOperationPricing, importFromItinerary,
   addTransport, updateTransport, deleteTransport,
   addAccommodation, updateAccommodation, deleteAccommodation,
   addActivity, updateActivity, deleteActivity,
@@ -30,6 +30,7 @@ router.get('/', getOperations);
 router.post('/', createOperation);
 router.get('/:id', getOperationById);
 router.put('/:id', updateOperation);
+router.put('/:id/dates', managerOnly, updateOperationDates);
 router.delete('/:id', deleteOperation);
 router.post('/:id/group', groupServices);
 router.post('/:id/ungroup', ungroupServices);

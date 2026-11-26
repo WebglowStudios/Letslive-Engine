@@ -13,6 +13,7 @@ import { asyncHandler } from '../middleware/asyncHandler.js';
 import { AppError } from '../middleware/errorHandler.js';
 import { sendPaymentReminder } from '../services/emailService.js';
 import { logActivity } from '../utils/logActivity.js';
+import { updateOperationDatesAndSync } from '../utils/dateSync.js';
 
 const SALES_ONLY_ROLES = new Set(['sales-staff', 'sales-manager']);
 const OPS_ONLY_ROLES = new Set(['ops-staff']);
@@ -303,6 +304,41 @@ export const updateOperation = asyncHandler(async (req: Request, res: Response) 
   }
 
   res.status(200).json({ status: 'success', data: operation });
+});
+
+export const updateOperationDates = asyncHandler(async (req: Request, res: Response) => {
+  const { start, end, reason } = req.body;
+  if (!start) throw new AppError('Start travel date is required', 400);
+
+  const parsedStart = new Date(start);
+  if (isNaN(parsedStart.getTime())) throw new AppError('Invalid start travel date', 400);
+
+  const parsedEnd = end ? new Date(end) : undefined;
+  if (parsedEnd && isNaN(parsedEnd.getTime())) throw new AppError('Invalid end travel date', 400);
+  if (parsedEnd && parsedEnd < parsedStart) throw new AppError('Return date cannot be earlier than start date', 400);
+
+  const operation = await Operation.findById(req.params.id);
+  if (!operation) throw new AppError('Operation not found', 404);
+
+  const changeReason = (reason && String(reason).trim()) || 'Travel dates updated via Operations';
+  const result = await updateOperationDatesAndSync({
+    operation,
+    newStart: parsedStart,
+    explicitEnd: parsedEnd,
+    reason: changeReason,
+    userId: req.user?._id as any,
+  });
+
+  await logActivity({
+    req,
+    action: 'status_change',
+    entity: 'operation',
+    entityId: String(operation._id),
+    entityName: operation.operationId,
+    description: `Updated travel dates for ${operation.operationId} to ${parsedStart.toISOString().split('T')[0]}. Reason: ${changeReason}`,
+  });
+
+  res.status(200).json({ status: 'success', data: { travelDates: { start: result.start, end: result.end }, deltaDays: Math.round(result.deltaMs / 86400000) } });
 });
 
 export const recalculateOperation = asyncHandler(async (req: Request, res: Response) => {

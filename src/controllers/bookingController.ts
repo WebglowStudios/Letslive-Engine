@@ -13,6 +13,7 @@ import { sendBookingConfirmation, sendAdminNewBooking, sendConversionCongrats, s
 import { logActivity } from '../utils/logActivity.js';
 import ActivityLog from '../models/ActivityLog.js';
 import { autoCreateOperationFromBooking } from '../utils/operationBuilder.js';
+import { cascadeBookingDateUpdate } from '../utils/dateSync.js';
 import crypto from 'crypto';
 import { generateAccessToken, generateRefreshToken, setTokenCookies } from '../utils/generateToken.js';
 
@@ -1044,14 +1045,14 @@ export const updateBookingDates = asyncHandler(async (req: Request, res: Respons
   }
 
   const oldTravelDate = booking.travelDate;
-  
+  const oldReturnDate = booking.returnDate;
+
   booking.travelDate = new Date(travelDate);
-  if (returnDate) {
+  const hasExplicitReturn = Boolean(returnDate);
+  if (hasExplicitReturn) {
     booking.returnDate = new Date(returnDate);
-  } else {
-    booking.returnDate = undefined;
   }
-  
+
   booking.dateChangeHistory = booking.dateChangeHistory || [];
   booking.dateChangeHistory.push({
     oldDate: oldTravelDate,
@@ -1063,27 +1064,13 @@ export const updateBookingDates = asyncHandler(async (req: Request, res: Respons
 
   await booking.save();
 
-  // Cascade to Operation
-  const operation = await Operation.findOne({ 
-    $or: [
-      { bookings: booking._id },
-      { booking: booking._id }
-    ]
-  } as any);
-  if (operation) {
-    operation.travelDates = {
-      start: booking.travelDate,
-      end: booking.returnDate || booking.travelDate, // fallback if returnDate undefined
-    };
-    await operation.save();
-  }
-
-  // Cascade to Enquiry
-  if (booking.enquiry) {
-    await Enquiry.findByIdAndUpdate(booking.enquiry, {
-      travelDate: booking.travelDate
-    });
-  }
+  // Cascade to Operation, child services, Enquiry & linked Custom Package
+  await cascadeBookingDateUpdate({
+    booking,
+    oldTravelDate,
+    oldReturnDate,
+    hasExplicitReturn,
+  });
 
   await logActivity({
     req,

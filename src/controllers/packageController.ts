@@ -9,6 +9,7 @@ import MediaImage from '../models/MediaImage.js';
 import { asyncHandler } from '../middleware/asyncHandler.js';
 import { AppError } from '../middleware/errorHandler.js';
 import { logActivity } from '../utils/logActivity.js';
+import { cascadePackageDateUpdate } from '../utils/dateSync.js';
 
 // @desc    Get all packages with filtering, search, sort, pagination
 // @route   GET /api/packages
@@ -454,6 +455,9 @@ export const updatePackage = asyncHandler(async (req: Request, res: Response) =>
     mongoUpdate.$unset = unsetData;
   }
 
+  const oldStartDate = pkgCheck.travelDates?.startDate;
+  const oldEndDate = pkgCheck.travelDates?.endDate;
+
   const pkg = await Package.findByIdAndUpdate(req.params.id, mongoUpdate, {
     new: true,
     runValidators: true,
@@ -461,6 +465,15 @@ export const updatePackage = asyncHandler(async (req: Request, res: Response) =>
 
   if (!pkg) {
     throw new AppError('Package not found', 404);
+  }
+
+  if (isCustomItinerary && req.body.travelDates) {
+    await cascadePackageDateUpdate({
+      pkg,
+      oldStartDate,
+      oldEndDate,
+      userId: req.user?._id as any,
+    });
   }
 
   // If this package is linked to an enquiry and name was updated, keep enquiry.packageName in sync
