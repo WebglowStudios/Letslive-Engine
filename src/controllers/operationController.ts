@@ -1316,8 +1316,18 @@ export const allotCustomerPaymentAdvance = asyncHandler(async (req: Request, res
   const samplePaidDate = unassignedPayments[0]?.paidDate || new Date();
   const sampleDueDate = unassignedPayments[0]?.dueDate || new Date();
 
+  let flightOrTrainLabel = 'Flights & Trains Payment';
+  if (validAllocations.some((a: any) => a.category === 'flight')) {
+    const opTransports = await OperationTransport.find({ operation: operationId }).select('type').lean();
+    if (opTransports.length > 0 && opTransports.every((t: any) => t.type === 'train')) {
+      flightOrTrainLabel = 'Train Ticket Payment';
+    } else if (opTransports.length > 0 && opTransports.every((t: any) => t.type === 'flight')) {
+      flightOrTrainLabel = 'Flight Ticket Payment';
+    }
+  }
+
   const categoryNames: Record<string, string> = {
-    flight: 'Flights & Trains Payment',
+    flight: flightOrTrainLabel,
     hotel: 'Hotel & Stay Payment',
     land: 'Land Package & Activities Payment',
     visa: 'Visa Fees Payment',
@@ -1619,10 +1629,12 @@ export const addOperationPassenger = asyncHandler(async (req: Request, res: Resp
       operation.sellingPrice = (operation.sellingPrice || 0) + totalPassengerExtra;
 
       if (rawFlightPrice > 0) {
+        const opTransports = await OperationTransport.find({ operation: operation._id }).select('type').lean();
+        const isTrainOnlyOp = opTransports.length > 0 && opTransports.every((t: any) => t.type === 'train');
         await CustomerPayment.create({
           operation: operation._id,
           booking: booking._id,
-          milestone: `Flight Booking - ${sanitizedPassenger.name || 'Passenger'}`,
+          milestone: `${isTrainOnlyOp ? 'Train' : 'Flight'} Booking - ${sanitizedPassenger.name || 'Passenger'}`,
           category: 'flight',
           amount: rawFlightPrice,
           paidAmount: 0,
@@ -1761,10 +1773,12 @@ export const addOperationPassenger = asyncHandler(async (req: Request, res: Resp
 
     // 4. Create Categorized Payments
     if (rawFlightPrice > 0) {
+      const opTransports = await OperationTransport.find({ operation: operation._id }).select('type').lean();
+      const isTrainOnlyOp = opTransports.length > 0 && opTransports.every((t: any) => t.type === 'train');
       await CustomerPayment.create({
         operation: operation._id,
         booking: newBooking._id,
-        milestone: `Flight Booking - ${sanitizedPassenger.name || 'Passenger'}`,
+        milestone: `${isTrainOnlyOp ? 'Train' : 'Flight'} Booking - ${sanitizedPassenger.name || 'Passenger'}`,
         category: 'flight',
         amount: rawFlightPrice,
         paidAmount: 0,
