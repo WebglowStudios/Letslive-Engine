@@ -174,8 +174,8 @@ export const getOperationById = asyncHandler(async (req: Request, res: Response)
   }
 
   const [transports, accommodations, activities, vendorPayments, customerPayments] = await Promise.all([
-    OperationTransport.find({ operation: operation._id }).sort({ date: 1 }),
-    OperationAccommodation.find({ operation: operation._id }).sort({ checkIn: 1 }),
+    OperationTransport.find({ operation: operation._id }).sort({ 'legs.0.date': 1, createdAt: 1 }),
+    OperationAccommodation.find({ operation: operation._id }).sort({ checkIn: 1, createdAt: 1 }),
     OperationActivity.find({ operation: operation._id }).sort({ date: 1, createdAt: 1 }),
     VendorPayment.find({ operation: operation._id }).sort({ dueDate: 1 }),
     CustomerPayment.find({ operation: operation._id }).sort({ dueDate: 1 }).populate('booking', 'bookingId primaryTraveller'),
