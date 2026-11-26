@@ -17,19 +17,19 @@ async function backfillAssignedTo() {
     // Enforce model registration
     console.log(`Loaded models: ${Enquiry.modelName}, ${Operation.modelName}`);
 
-    // Find all operations that don't have an assignedTo or where it's null
-    const operations = await Operation.find({ assignedTo: { $exists: false } }).populate('enquiry');
-    const operationsNull = await Operation.find({ assignedTo: null }).populate('enquiry');
-    
-    const allOps = [...operations, ...operationsNull];
+    // Find all operations that don't have a salesperson or where it's null
+    const allOps = await Operation.find({
+      $or: [{ salesperson: { $exists: false } }, { salesperson: null }],
+    }).populate('enquiry');
+
     let updatedCount = 0;
-    
+
     for (const op of allOps) {
       if (op.enquiry && (op.enquiry as any).assignedTo) {
-        op.assignedTo = (op.enquiry as any).assignedTo;
+        op.salesperson = (op.enquiry as any).assignedTo;
         await op.save();
         updatedCount++;
-        console.log(`Updated Operation ${op.operationId} to inherit assignedTo from Enquiry`);
+        console.log(`Updated Operation ${op.operationId} to inherit salesperson from Enquiry`);
       }
     }
     

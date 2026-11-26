@@ -2,6 +2,7 @@ import { Request, Response } from 'express';
 import Operation from '../models/Operation.js';
 import Booking from '../models/Booking.js';
 import Package from '../models/Package.js';
+import User from '../models/User.js';
 import OperationTransport from '../models/OperationTransport.js';
 import OperationAccommodation from '../models/OperationAccommodation.js';
 import OperationActivity from '../models/OperationActivity.js';
@@ -13,6 +14,32 @@ import { AppError } from '../middleware/errorHandler.js';
 import { sendPaymentReminder } from '../services/emailService.js';
 import { logActivity } from '../utils/logActivity.js';
 
+const SALES_ONLY_ROLES = new Set(['sales-staff', 'sales-manager']);
+const OPS_ONLY_ROLES = new Set(['ops-staff']);
+
+async function validateOperationAssignees(assignedTo?: unknown, salesperson?: unknown) {
+  if (assignedTo) {
+    const opsUser = await User.findById(assignedTo).select('firstName lastName role').lean();
+    if (!opsUser) throw new AppError('Ops assignee not found', 404);
+    if (SALES_ONLY_ROLES.has(opsUser.role)) {
+      throw new AppError(
+        `${opsUser.firstName} ${opsUser.lastName} is Sales staff (${opsUser.role}) and cannot be assigned as Ops. Assign them as Salesperson instead.`,
+        400
+      );
+    }
+  }
+  if (salesperson) {
+    const salesUser = await User.findById(salesperson).select('firstName lastName role').lean();
+    if (!salesUser) throw new AppError('Salesperson not found', 404);
+    if (OPS_ONLY_ROLES.has(salesUser.role)) {
+      throw new AppError(
+        `${salesUser.firstName} ${salesUser.lastName} is Ops staff (${salesUser.role}) and cannot be assigned as Salesperson.`,
+        400
+      );
+    }
+  }
+}
+
 // ─── OPERATIONS CRUD ───
 
 export const getOperations = asyncHandler(async (req: Request, res: Response) => {
@@ -22,6 +49,7 @@ export const getOperations = asyncHandler(async (req: Request, res: Response) =>
   const filter: Record<string, unknown> = {};
   if (req.query.status) filter.status = req.query.status;
   if (req.query.assignedTo) filter.assignedTo = req.query.assignedTo;
+  if (req.query.salesperson) filter.salesperson = req.query.salesperson;
   if (req.query.destination) filter.destination = new RegExp(req.query.destination as string, 'i');
   if (req.query.incentiveStatus === 'pending') {
     filter.status = 'completed';
@@ -29,6 +57,8 @@ export const getOperations = asyncHandler(async (req: Request, res: Response) =>
   }
   if (req.user!.role === 'staff' || req.user!.role === 'ops-staff') {
     filter.assignedTo = req.user!._id;
+  } else if (req.user!.role === 'sales-staff') {
+    filter.salesperson = req.user!._id;
   }
 
   if (req.query.hasPendingPayment === 'true') {
@@ -133,7 +163,14 @@ export const getOperationById = asyncHandler(async (req: Request, res: Response)
     ]
   }).populate('package', 'name slug isCustom description itinerary isInternational visaIncluded flightsIncluded trainsIncluded hideTrainInfo mergeHotelAndActivity flightPrice landCost hotelPrice activityPrice transferPrice activityAndTransportPrice extraMealsIncluded extraMealsCount extraMealsPrice visaPrice trainPrice cruiseIncluded cruisePrice flights stays').populate('assignedTo', 'firstName lastName email').populate('salesperson', 'firstName lastName email');
   if (!operation) throw new AppError('Operation not found', 404);
-  if ((req.user!.role === 'staff' || req.user!.role === 'ops-staff') && operation.assignedTo?.toString() !== req.user!._id.toString()) throw new AppError('Access denied', 403);
+  const opsAssigneeId = (operation.assignedTo as any)?._id?.toString() || operation.assignedTo?.toString();
+  const opSalespersonId = (operation.salesperson as any)?._id?.toString() || operation.salesperson?.toString();
+  if ((req.user!.role === 'staff' || req.user!.role === 'ops-staff') && opsAssigneeId !== req.user!._id.toString()) {
+    throw new AppError('Access denied', 403);
+  }
+  if (req.user!.role === 'sales-staff' && opSalespersonId !== req.user!._id.toString()) {
+    throw new AppError('Access denied', 403);
+  }
 
   const [transports, accommodations, activities, vendorPayments, customerPayments] = await Promise.all([
     OperationTransport.find({ operation: operation._id }).sort({ date: 1 }),
@@ -212,6 +249,9 @@ export const getOperationById = asyncHandler(async (req: Request, res: Response)
 });
 
 export const createOperation = asyncHandler(async (req: Request, res: Response) => {
+  if (req.body.assignedTo === '') req.body.assignedTo = undefined;
+  if (req.body.salesperson === '') req.body.salesperson = undefined;
+  await validateOperationAssignees(req.body.assignedTo, req.body.salesperson);
   const operation = await Operation.create(req.body);
   res.status(201).json({ status: 'success', data: operation });
 });
@@ -219,6 +259,13 @@ export const createOperation = asyncHandler(async (req: Request, res: Response) 
 export const updateOperation = asyncHandler(async (req: Request, res: Response) => {
   const operation = await Operation.findById(req.params.id);
   if (!operation) throw new AppError('Operation not found', 404);
+
+  if (req.body.assignedTo === '' || req.body.assignedTo === null) req.body.assignedTo = undefined;
+  if (req.body.salesperson === '' || req.body.salesperson === null) req.body.salesperson = undefined;
+  await validateOperationAssignees(
+    'assignedTo' in req.body ? req.body.assignedTo : undefined,
+    'salesperson' in req.body ? req.body.salesperson : undefined
+  );
 
   Object.assign(operation, req.body);
 
@@ -1433,8 +1480,20 @@ export const getUrgentPayments = asyncHandler(async (_req: Request, res: Respons
 
 export const getSalespersonStats = asyncHandler(async (_req: Request, res: Response) => {
   const stats = await Operation.aggregate([
-    { $match: { assignedTo: { $exists: true, $ne: null } } },
-    { $group: { _id: '$assignedTo', totalBookings: { $sum: 1 }, totalRevenue: { $sum: '$sellingPrice' }, totalCost: { $sum: '$totalVendorCost' }, totalProfit: { $sum: '$grossProfit' }, completed: { $sum: { $cond: [{ $eq: ['$status', 'completed'] }, 1, 0] } } } },
+    {
+      $match: {
+        $or: [
+          { salesperson: { $exists: true, $ne: null } },
+          { assignedTo: { $exists: true, $ne: null } },
+        ],
+      },
+    },
+    {
+      $addFields: {
+        effectiveSalesperson: { $ifNull: ['$salesperson', '$assignedTo'] },
+      },
+    },
+    { $group: { _id: '$effectiveSalesperson', totalBookings: { $sum: 1 }, totalRevenue: { $sum: '$sellingPrice' }, totalCost: { $sum: '$totalVendorCost' }, totalProfit: { $sum: '$grossProfit' }, completed: { $sum: { $cond: [{ $eq: ['$status', 'completed'] }, 1, 0] } } } },
     { $lookup: { from: 'users', localField: '_id', foreignField: '_id', as: 'user' } },
     { $unwind: '$user' },
     { $project: { _id: 1, name: { $concat: ['$user.firstName', ' ', '$user.lastName'] }, email: '$user.email', role: '$user.role', totalBookings: 1, totalRevenue: 1, totalCost: 1, totalProfit: 1, completed: 1, avgMargin: { $cond: [{ $gt: ['$totalRevenue', 0] }, { $multiply: [{ $divide: ['$totalProfit', '$totalRevenue'] }, 100] }, 0] } } },

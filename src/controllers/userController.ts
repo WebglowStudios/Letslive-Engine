@@ -339,16 +339,19 @@ export const getUserPerformance = asyncHandler(async (req: Request, res: Respons
 
   // 2b. Revenue, Profit & Incentives — count operations WHERE THIS PERSON IS THE SALESPERSON
   //     Uses `salesperson` — this is purely about who CLOSED the sale / gets the credit
-  //     Falls back to `assignedTo` only for legacy operations that predate the salesperson field
-  const salesMatch: Record<string, any> = {
-    $or: [
-      { salesperson: userId },
-      // Legacy fallback: if no salesperson is set, fall back to assignedTo
-      // so pre-migration ops are still credited correctly
-      { salesperson: { $exists: false }, assignedTo: userId },
-      { salesperson: null, assignedTo: userId },
-    ],
-  };
+  //     Falls back to `assignedTo` only for legacy operations on non-ops-only roles
+  const isOpsOnlyRole = userProfile?.role === 'ops-staff' || userProfile?.role === 'ops-manager';
+  const salesMatch: Record<string, any> = isOpsOnlyRole
+    ? { salesperson: userId }
+    : {
+        $or: [
+          { salesperson: userId },
+          // Legacy fallback: if no salesperson is set, fall back to assignedTo
+          // so pre-migration ops are still credited correctly
+          { salesperson: { $exists: false }, assignedTo: userId },
+          { salesperson: null, assignedTo: userId },
+        ],
+      };
   if (dateFilter) salesMatch.createdAt = dateFilter;
 
   const opsStats = await Operation.aggregate([
@@ -534,14 +537,16 @@ export const getUserPerformance = asyncHandler(async (req: Request, res: Respons
   };
 
   // Recent Converted Operations — show operations WHERE THIS PERSON IS THE SALESPERSON
-  // (same salesperson match with legacy fallback as the revenue/profit query above)
-  const recentOpsMatch: Record<string, any> = {
-    $or: [
-      { salesperson: userId },
-      { salesperson: { $exists: false }, assignedTo: userId },
-      { salesperson: null, assignedTo: userId },
-    ],
-  };
+  // (same salesperson match as the revenue/profit query above)
+  const recentOpsMatch: Record<string, any> = isOpsOnlyRole
+    ? { salesperson: userId }
+    : {
+        $or: [
+          { salesperson: userId },
+          { salesperson: { $exists: false }, assignedTo: userId },
+          { salesperson: null, assignedTo: userId },
+        ],
+      };
   if (dateFilter) recentOpsMatch.createdAt = dateFilter;
   const recentOperations = await Operation.find(recentOpsMatch)
     .sort({ createdAt: -1 })
