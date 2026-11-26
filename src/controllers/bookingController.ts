@@ -667,7 +667,7 @@ export const getBookingVoucherData = asyncHandler(async (req: Request, res: Resp
   let pdfFlights: any[] = transports
     .filter((t: any) => t.type === 'flight')
     .flatMap((t: any) => (t.legs || []).map((leg: any) => ({
-      airline: leg.airline || t.airline || (t.title && !t.title.toLowerCase().includes('transfer') && !t.title.toLowerCase().includes('flight group') ? t.title.replace(/\s*flight$/i, '') : '') || 'Flight',
+      airline: leg.airline || t.airline || (t.title && !t.title.toLowerCase().includes('transfer') && !t.title.toLowerCase().includes('group') && !t.title.toLowerCase().includes('train') ? t.title.replace(/\s*flight$/i, '').trim() : '') || 'Flight',
       flightNumber: leg.flightNumber || t.flightNumber || '',
       pnr: leg.pnr || t.pnr || '',
       date: leg.date,
@@ -680,7 +680,7 @@ export const getBookingVoucherData = asyncHandler(async (req: Request, res: Resp
   let pdfTrains: any[] = transports
     .filter((t: any) => t.type === 'train')
     .flatMap((t: any) => (t.legs || []).map((leg: any) => ({
-      airline: leg.airline || t.airline || (t.title && !t.title.toLowerCase().includes('train group') ? t.title : '') || 'Railway',
+      airline: leg.airline || t.airline || (t.title && !t.title.toLowerCase().includes('group') && !t.title.toLowerCase().includes('flight') ? t.title : '') || 'Railway',
       flightNumber: leg.flightNumber || t.flightNumber || '',
       pnr: leg.pnr || t.pnr || '',
       date: leg.date,
