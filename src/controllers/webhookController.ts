@@ -10,6 +10,7 @@ import Enquiry from '../models/Enquiry.js';
 import { autoCreateOperationFromBooking, syncEnquiryOnBookingPaymentSuccess } from '../utils/operationBuilder.js';
 import { sendBookingConfirmation, sendAdminNewBooking } from '../services/emailService.js';
 import { getRazorpay } from './paymentController.js';
+import { applySuccessfulBookingPayment } from '../utils/customBookingHelper.js';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // POST /api/webhooks/razorpay
@@ -272,103 +273,66 @@ export async function razorpayWebhook(req: Request, res: Response): Promise<void
         return;
       }
 
-      // Idempotency check
-      const alreadyRecorded = booking.paymentHistory.some(
-        (p) => p.transactionId === razorpayPaymentId
-      );
+      const joinToken = notes?.joinToken;
+      const result = await applySuccessfulBookingPayment({
+        booking,
+        razorpayPaymentId,
+        amountINR,
+        joinToken,
+      });
 
-      if (alreadyRecorded) {
+      if (result.alreadyProcessed) {
         console.log(`[WEBHOOK] Payment ${razorpayPaymentId} already recorded for booking ${bookingId} — skipping (idempotent)`);
         res.status(200).json({ status: 'ok', message: 'Already processed' });
         return;
       }
 
-      const bookingDue = booking.totalAmount - (booking.paidAmount || 0);
-      const creditedAmount = bookingDue > 0 && amountINR > bookingDue ? bookingDue : amountINR;
-
-      // Record payment
-      booking.paymentHistory.push({
-        amount: creditedAmount,
-        method: 'razorpay',
-        transactionId: razorpayPaymentId,
-        date: new Date(),
-        status: 'success',
-      });
-
-      // Update paidAmount and derive paymentStatus
-      booking.paidAmount = (booking.paidAmount || 0) + creditedAmount;
-
-      const wasConfirmed = booking.bookingStatus === 'confirmed';
-
-      if (booking.paidAmount >= booking.totalAmount) {
-        booking.paymentStatus = 'paid';
-        if (booking.bookingStatus === 'pending') {
-          booking.bookingStatus = 'confirmed';
-        }
-      } else {
-        booking.paymentStatus = 'partial';
-        if (booking.bookingStatus === 'pending') {
-          booking.bookingStatus = 'confirmed';
-        }
-      }
-
-      await booking.save();
       console.log(`[WEBHOOK] Booking ${bookingId} updated — paidAmount: ₹${booking.paidAmount}, paymentStatus: ${booking.paymentStatus}, bookingStatus: ${booking.bookingStatus}`);
-
-      if (booking.bookingStatus === 'confirmed') {
-        await syncEnquiryOnBookingPaymentSuccess(booking._id);
-      }
-
-      // Sync this payment to the Operation's installments if it exists
-      await syncBookingPaymentToOperation(bookingId, amountINR, 'razorpay', razorpayPaymentId);
 
       // Respond to Razorpay immediately
       res.status(200).json({ status: 'ok' });
 
-      // ── 11. Auto-create Operation if booking just became confirmed ─────────
-      const justConfirmed = !wasConfirmed && booking.bookingStatus === 'confirmed';
-
-      if (justConfirmed) {
+      // Send email notifications on first confirmation or co-traveller join
+      if (result.justConfirmed || result.appliedJoiner) {
         try {
           const populatedBooking = await Booking.findById(booking._id)
             .populate('package', 'name price')
             .populate('user', 'firstName lastName email phone');
-            
+
           if (populatedBooking) {
             const pkg = populatedBooking.package as unknown as { name?: string };
             const usr = populatedBooking.user as unknown as { firstName?: string; lastName?: string; email?: string };
             const travellers = populatedBooking.travellers as { adults?: number; children?: number };
-            const customerName = usr ? `${usr.firstName || ''} ${usr.lastName || ''}`.trim() : 'Customer';
             const adults = travellers?.adults || 1;
             const children = travellers?.children || 0;
-            
-            if (usr?.email) {
-              sendBookingConfirmation(usr.email, usr.firstName || 'Customer', {
+            const recipientEmail = result.payerEmail || usr?.email;
+            const recipientFirstName = result.appliedJoiner?.primaryTraveller?.firstName || usr?.firstName || 'Customer';
+            const customerName = result.payerName || (usr ? `${usr.firstName || ''} ${usr.lastName || ''}`.trim() : 'Customer');
+
+            if (recipientEmail) {
+              sendBookingConfirmation(recipientEmail, recipientFirstName, {
                 bookingId: populatedBooking.bookingId || String(populatedBooking._id),
                 packageName: pkg?.name || 'Package',
                 travelDate: populatedBooking.travelDate
                   ? new Date(populatedBooking.travelDate).toLocaleDateString('en-IN', { day: 'numeric', month: 'long', year: 'numeric' })
                   : 'TBD',
-                amount: populatedBooking.totalAmount,
+                amount: result.creditedAmount || populatedBooking.totalAmount,
                 travellers: `${adults} Adult${adults > 1 ? 's' : ''}${children ? `, ${children} Child${children > 1 ? 'ren' : ''}` : ''}`,
+                brand: populatedBooking.brand,
               }).catch((err) => console.error('[WEBHOOK] Failed to send booking confirmation:', err));
             }
-        
+
             sendAdminNewBooking(
-              customerName,
+              result.appliedJoiner ? `${customerName} (Joined #${populatedBooking.bookingId || String(populatedBooking._id).slice(-6).toUpperCase()})` : customerName,
               pkg?.name || 'Package',
-              populatedBooking.totalAmount,
+              result.creditedAmount || populatedBooking.totalAmount,
               populatedBooking.travelDate
                 ? new Date(populatedBooking.travelDate).toLocaleDateString('en-IN', { day: 'numeric', month: 'long', year: 'numeric' })
                 : 'TBD'
             ).catch((err) => console.error('[WEBHOOK] Failed to send admin booking notification:', err));
           }
-
-          await autoCreateOperationFromBooking(booking._id);
-          console.log(`[WEBHOOK] Operation auto-creation check passed for booking ${bookingId}`);
-        } catch (opErr) {
-          // Log but don't throw — payment is already recorded, Operation creation is secondary
-          console.error('[WEBHOOK] Error creating Operation:', opErr);
+        } catch (emailErr) {
+          console.error('[WEBHOOK] Error sending confirmation notifications:', emailErr);
         }
       }
     }

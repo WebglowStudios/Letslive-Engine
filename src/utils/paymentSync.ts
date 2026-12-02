@@ -17,11 +17,15 @@ export async function syncBookingPaymentToOperation(
     });
     if (!op) return; // No operation exists yet, auto-create will handle initial payments if needed
 
-    // Find all unpaid installments
-    const unpaidPayments = await CustomerPayment.find({
+    // Find all unpaid installments (scoped to this booking when the operation holds multiple bookings, e.g. Group Tours)
+    const cpQuery: Record<string, any> = {
       operation: op._id,
       status: { $ne: 'paid' },
-    }).sort({ dueDate: 1, _id: 1 });
+    };
+    if ((op.bookings?.length || 0) > 1) {
+      cpQuery.booking = bookingId;
+    }
+    const unpaidPayments = await CustomerPayment.find(cpQuery).sort({ dueDate: 1, _id: 1 });
 
     let remaining = amount;
 

@@ -342,8 +342,9 @@ export const getUserPerformance = asyncHandler(async (req: Request, res: Respons
   //     Falls back to `assignedTo` only for legacy operations on non-ops-only roles
   const isOpsOnlyRole = userProfile?.role === 'ops-staff' || userProfile?.role === 'ops-manager';
   const salesMatch: Record<string, any> = isOpsOnlyRole
-    ? { salesperson: userId }
+    ? { salesperson: userId, status: { $ne: 'cancelled' } }
     : {
+        status: { $ne: 'cancelled' },
         $or: [
           { salesperson: userId },
           // Legacy fallback: if no salesperson is set, fall back to assignedTo

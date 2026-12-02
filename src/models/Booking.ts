@@ -6,6 +6,33 @@ export interface IPaymentRecord {
   transactionId: string;
   date: Date;
   status: string;
+  payerName?: string;
+  payerEmail?: string;
+}
+
+export interface IPendingJoiner {
+  token: string;
+  user: mongoose.Types.ObjectId;
+  primaryTraveller: {
+    firstName: string;
+    lastName: string;
+    email: string;
+    phone?: string;
+    panCard?: string;
+    passportNumber?: string;
+    passportExpiry?: Date;
+    issuingCountry?: string;
+    dob?: Date;
+    gender?: string;
+    age?: number;
+  };
+  travellers: { adults: number; children: number; infants: number };
+  travellersDetails: { name: string; age?: number; dob?: Date; gender?: string; phone?: string; type: 'adult' | 'child' | 'infant'; passportNumber?: string; passportExpiry?: Date; issuingCountry?: string }[];
+  contactPhone?: string;
+  contactEmail?: string;
+  specialRequests?: string;
+  totalAmountDelta?: number;
+  createdAt: Date;
 }
 
 export interface ISelectedHotelOption {
@@ -61,6 +88,7 @@ export interface IBooking extends Document {
   cancelledAt?: Date;
   selectedHotelOptions?: ISelectedHotelOption[];
   hotelUpgradeTotal?: number;
+  pendingJoiners?: IPendingJoiner[];
   createdAt: Date;
   updatedAt: Date;
 }
@@ -153,6 +181,8 @@ const bookingSchema = new Schema<IBooking>(
         transactionId: { type: String },
         date: { type: Date },
         status: { type: String },
+        payerName: { type: String },
+        payerEmail: { type: String },
       },
     ],
     dateChangeHistory: [
@@ -178,6 +208,24 @@ const bookingSchema = new Schema<IBooking>(
       },
     ],
     hotelUpgradeTotal: { type: Number, default: 0 },
+    pendingJoiners: [
+      {
+        token: { type: String, required: true },
+        user: { type: Schema.Types.ObjectId, ref: 'User', required: true },
+        primaryTraveller: { type: Schema.Types.Mixed },
+        travellers: {
+          adults: { type: Number, default: 1 },
+          children: { type: Number, default: 0 },
+          infants: { type: Number, default: 0 },
+        },
+        travellersDetails: [{ type: Schema.Types.Mixed }],
+        contactPhone: { type: String },
+        contactEmail: { type: String },
+        specialRequests: { type: String },
+        totalAmountDelta: { type: Number, default: 0 },
+        createdAt: { type: Date, default: Date.now },
+      },
+    ],
   },
   {
     timestamps: true,

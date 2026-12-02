@@ -14,6 +14,13 @@ import { logActivity } from '../utils/logActivity.js';
 import ActivityLog from '../models/ActivityLog.js';
 import { autoCreateOperationFromBooking } from '../utils/operationBuilder.js';
 import { cascadeBookingDateUpdate } from '../utils/dateSync.js';
+import {
+  buildGroupBookingSummary,
+  calculateAgeFromDob,
+  findActiveBookingForCustomPackage,
+  findMatchingTravellerIndex,
+  isPlaceholderTravellerName,
+} from '../utils/customBookingHelper.js';
 import crypto from 'crypto';
 import { generateAccessToken, generateRefreshToken, setTokenCookies } from '../utils/generateToken.js';
 
@@ -79,6 +86,25 @@ export const createBooking = asyncHandler(async (req: Request, res: Response) =>
   if (req.body.travellersDetails) {
     req.body.travellersDetails = sanitizeTravellersDetails(req.body.travellersDetails);
   }
+  if (req.body.primaryTraveller) {
+    const pt = req.body.primaryTraveller;
+    const rawPtAge = (pt.age !== '' && pt.age !== undefined && pt.age !== null) ? Number(pt.age) : undefined;
+    const computedPtAge = (rawPtAge !== undefined && !isNaN(rawPtAge)) ? rawPtAge : calculateAgeFromDob(pt.dob);
+    req.body.primaryTraveller = {
+      ...pt,
+      dob: pt.dob ? new Date(pt.dob) : undefined,
+      age: computedPtAge,
+    };
+    // Ensure primary traveller entry in travellersDetails[0] carries age/dob too
+    if (Array.isArray(req.body.travellersDetails) && req.body.travellersDetails.length > 0 && computedPtAge !== undefined) {
+      if (req.body.travellersDetails[0].age === undefined) {
+        req.body.travellersDetails[0].age = computedPtAge;
+      }
+      if (!req.body.travellersDetails[0].dob && req.body.primaryTraveller.dob) {
+        req.body.travellersDetails[0].dob = req.body.primaryTraveller.dob;
+      }
+    }
+  }
 
   const pkg = await Package.findById(packageId);
   if (!pkg) {
@@ -107,7 +133,21 @@ export const createBooking = asyncHandler(async (req: Request, res: Response) =>
   let basePrice = pkg.price;
   if (req.body.departureId && pkg.isGroupTour && pkg.departures) {
     const dep = pkg.departures.find((d: any) => String(d._id) === String(req.body.departureId));
-    if (dep && dep.price > 0) {
+    if (!dep) {
+      throw new AppError('Selected departure not found', 404);
+    }
+    if (dep.status === 'sold-out' || dep.status === 'cancelled') {
+      throw new AppError('This group departure is sold out or cancelled', 400);
+    }
+    const requestedPax = adults + children;
+    if (dep.totalSlots > 0 && (dep.bookedSlots || 0) + requestedPax > dep.totalSlots) {
+      const slotsLeft = Math.max(0, dep.totalSlots - (dep.bookedSlots || 0));
+      throw new AppError(
+        `Only ${slotsLeft} slot${slotsLeft === 1 ? '' : 's'} remaining on this departure`,
+        400
+      );
+    }
+    if (dep.price > 0) {
       basePrice = dep.price;
     }
   }
@@ -128,7 +168,7 @@ export const createBooking = asyncHandler(async (req: Request, res: Response) =>
   if (pkg.priceUnit === 'group' || pkg.priceUnit === 'family') {
     hotelUpgradeTotal = hotelUpgradePerPax;
   } else if (pkg.priceUnit === 'couple') {
-    hotelUpgradeTotal = hotelUpgradePerPax * Math.max(1, Math.round((adults + children) / 2));
+    hotelUpgradeTotal = hotelUpgradePerPax * Math.max(1, Math.ceil((adults + children) / 2));
   } else {
     hotelUpgradeTotal = hotelUpgradePerPax * (adults + children);
   }
@@ -136,15 +176,15 @@ export const createBooking = asyncHandler(async (req: Request, res: Response) =>
   let totalAmount = (basePrice * adults + basePrice * children) + hotelUpgradeTotal;
   if (pkg.priceUnit === 'group' || pkg.priceUnit === 'family') {
     const includedPax = (pkg.adultCount || 0) + (pkg.childCount || 0) || 1;
-    const totalPax = adults + children;
-    if (totalPax > includedPax && pkg.extraPersonPrice) {
-      totalAmount = basePrice + ((totalPax - includedPax) * pkg.extraPersonPrice) + hotelUpgradeTotal;
+    const paxTotal = adults + children;
+    if (paxTotal > includedPax && pkg.extraPersonPrice) {
+      totalAmount = basePrice + ((paxTotal - includedPax) * pkg.extraPersonPrice) + hotelUpgradeTotal;
     } else {
       totalAmount = basePrice + hotelUpgradeTotal;
     }
   } else if (pkg.priceUnit === 'couple') {
-    const totalPax = adults + children;
-    const couplesCount = Math.max(1, Math.round(totalPax / 2));
+    const paxTotal = adults + children;
+    const couplesCount = Math.max(1, Math.ceil(paxTotal / 2));
     totalAmount = basePrice * couplesCount + hotelUpgradeTotal;
   }
   
@@ -179,6 +219,113 @@ export const createBooking = asyncHandler(async (req: Request, res: Response) =>
           await coupon.save();
         }
       }
+    }
+  }
+
+  // If this is a shared Custom Itinerary link that already has an active Booking,
+  // do NOT create a duplicate Booking — stage this user's details as a pending joiner
+  // so their payment deducts from the existing booking and merges their traveller info on success.
+  if (pkg.isCustom) {
+    const existingBooking = await findActiveBookingForCustomPackage(pkg._id);
+    if (existingBooking) {
+      const existingDetailsList = Array.isArray(existingBooking.travellersDetails) ? existingBooking.travellersDetails : [];
+      const existingNamedCount = existingDetailsList.filter(
+        (t: any) => !isPlaceholderTravellerName(t?.name)
+      ).length || 1;
+      const incomingDetailsList = Array.isArray(req.body.travellersDetails) ? req.body.travellersDetails : [];
+      const netNewTravellers = incomingDetailsList.filter(
+        (td: any) => findMatchingTravellerIndex(existingDetailsList, td) === -1
+      );
+      const incomingCount = incomingDetailsList.length > 0
+        ? netNewTravellers.length
+        : (adults + children);
+
+      let totalAmountDelta = 0;
+      if (pkg.priceUnit === 'group' || pkg.priceUnit === 'family') {
+        const includedPax = (pkg.adultCount || 0) + (pkg.childCount || 0) || 1;
+        const alreadyBilledPax = Math.max(
+          includedPax,
+          (existingBooking.travellers?.adults || 1) + (existingBooking.travellers?.children || 0)
+        );
+        const projectedPax = existingNamedCount + incomingCount;
+        if (projectedPax > alreadyBilledPax && pkg.extraPersonPrice) {
+          totalAmountDelta = (projectedPax - alreadyBilledPax) * pkg.extraPersonPrice;
+        }
+      } else if (pkg.priceUnit === 'couple') {
+        const preDiscountBase = (existingBooking.totalAmount || 0) + (existingBooking.discountAmount || 0) - (existingBooking.hotelUpgradeTotal || 0);
+        const couplesFromAmount = basePrice > 0 ? Math.max(1, Math.round(preDiscountBase / basePrice)) : 1;
+        const couplesFromTravellers = Math.max(
+          1,
+          Math.ceil(((existingBooking.travellers?.adults || 1) + (existingBooking.travellers?.children || 0)) / 2)
+        );
+        const currentBilledCouples = Math.max(couplesFromAmount, couplesFromTravellers);
+        const projectedCouples = Math.max(1, Math.ceil((existingNamedCount + incomingCount) / 2));
+        if (projectedCouples > currentBilledCouples) {
+          totalAmountDelta = (projectedCouples - currentBilledCouples) * (basePrice + hotelUpgradePerPax);
+        }
+      } else {
+        // priceUnit === 'person'
+        const preDiscountBase = (existingBooking.totalAmount || 0) + (existingBooking.discountAmount || 0) - (existingBooking.hotelUpgradeTotal || 0);
+        const paxFromAmount = basePrice > 0 ? Math.max(1, Math.round(preDiscountBase / basePrice)) : existingNamedCount;
+        const paxFromTravellers = Math.max(1, (existingBooking.travellers?.adults || 1) + (existingBooking.travellers?.children || 0));
+        const currentBilledPax = Math.max(paxFromAmount, paxFromTravellers);
+        const projectedPax = existingNamedCount + incomingCount;
+        if (projectedPax > currentBilledPax) {
+          totalAmountDelta = (projectedPax - currentBilledPax) * (basePrice + hotelUpgradePerPax);
+        }
+      }
+
+      const effectiveTotal = (existingBooking.totalAmount || 0) + totalAmountDelta;
+      const remainingAmount = Math.max(0, effectiveTotal - (existingBooking.paidAmount || 0));
+
+      if (remainingAmount <= 0) {
+        throw new AppError(
+          'This custom itinerary booking has already been fully paid. No duplicate payment is needed.',
+          400
+        );
+      }
+
+      const joinToken = crypto.randomBytes(16).toString('hex');
+      const joinEntry = {
+        token: joinToken,
+        user: userId,
+        primaryTraveller: req.body.primaryTraveller || {},
+        travellers: { adults, children, infants },
+        travellersDetails: Array.isArray(req.body.travellersDetails) ? req.body.travellersDetails : [],
+        contactPhone: req.body.contactPhone || req.body.primaryTraveller?.phone,
+        contactEmail: req.body.contactEmail || req.body.primaryTraveller?.email,
+        specialRequests: req.body.specialRequests,
+        totalAmountDelta,
+        createdAt: new Date(),
+      };
+
+      const cutoff = Date.now() - 48 * 60 * 60 * 1000;
+      const freshPending = (existingBooking.pendingJoiners || []).filter(
+        (j: any) => new Date(j.createdAt).getTime() >= cutoff
+      );
+      freshPending.push(joinEntry as any);
+      existingBooking.pendingJoiners = freshPending as any;
+      await existingBooking.save();
+
+      const summary = await buildGroupBookingSummary(pkg as any, existingBooking);
+
+      res.status(200).json({
+        status: 'success',
+        joinedExisting: true,
+        joinToken,
+        totalAmountDelta,
+        groupBookingSummary: summary,
+        data: {
+          _id: existingBooking._id,
+          bookingId: existingBooking.bookingId,
+          totalAmount: effectiveTotal,
+          paidAmount: existingBooking.paidAmount || 0,
+          remainingAmount,
+          paymentStatus: existingBooking.paymentStatus,
+          bookingStatus: existingBooking.bookingStatus,
+        },
+      });
+      return;
     }
   }
 
@@ -540,9 +687,9 @@ export const getBookingById = asyncHandler(async (req: Request, res: Response) =
   const operation = await Operation.findOne({
     $or: [{ bookings: booking._id }, { booking: booking._id }]
   });
-  if (operation) {
+  if (operation && (operation.bookings?.length || 0) <= 1) {
     payments = await CustomerPayment.find({ operation: operation._id });
-    // Auto-repair any cards missing the booking reference
+    // Auto-repair any cards missing the booking reference on single-booking operations
     const brokenCards = payments.filter(p => !p.booking);
     for (const p of brokenCards) {
       p.booking = booking._id;
@@ -845,17 +992,22 @@ export const cancelBooking = asyncHandler(async (req: Request, res: Response) =>
   booking.cancelledAt = new Date();
   await booking.save();
 
-  // Free up group tour slots if it was a confirmed booking
+  // Free up group tour slots if it was a confirmed booking (and reopen departure if no longer full)
   if (wasConfirmed && booking.departureId && booking.package) {
     const Package = (await import('../models/Package.js')).default;
     const travellers = booking.travellers as { adults?: number; children?: number };
-    const adults = travellers?.adults || 1;
-    const children = travellers?.children || 0;
-    
-    await Package.updateOne(
-      { _id: booking.package, 'departures._id': booking.departureId },
-      { $inc: { 'departures.$.bookedSlots': -(adults + children) } }
-    ).catch(console.error);
+    const pax = (travellers?.adults || 1) + (travellers?.children || 0);
+    const pkg = await Package.findById(booking.package);
+    if (pkg && pkg.isGroupTour && pkg.departures) {
+      const departure = pkg.departures.find((d: any) => String(d._id) === String(booking.departureId));
+      if (departure) {
+        departure.bookedSlots = Math.max(0, (departure.bookedSlots || 0) - pax);
+        if (departure.status === 'sold-out' && (departure.totalSlots === 0 || departure.bookedSlots < departure.totalSlots)) {
+          departure.status = 'available';
+        }
+        await pkg.save().catch(console.error);
+      }
+    }
   }
 
   // Cancel ghost receivables (CustomerPayments)
@@ -987,6 +1139,8 @@ export const updateBookingStatus = asyncHandler(async (req: Request, res: Respon
     throw new AppError('Booking not found', 404);
   }
 
+  const prevStatus = booking.bookingStatus;
+
   if (bookingStatus) {
     booking.bookingStatus = bookingStatus;
     // Auto-sync payment status when booking status changes
@@ -1014,20 +1168,23 @@ export const updateBookingStatus = asyncHandler(async (req: Request, res: Respon
   
   await booking.save();
 
-  // Handle Group Tour Slots Update
-  if ((bookingStatus === 'confirmed' || bookingStatus === 'cancelled') && booking.departureId) {
+  // Handle Group Tour Slots Update only when crossing confirmed <-> cancelled boundaries
+  const becameConfirmed = bookingStatus === 'confirmed' && !['confirmed', 'staff-confirmed', 'vendor-confirmed', 'in-progress', 'completed'].includes(prevStatus);
+  const becameCancelled = bookingStatus === 'cancelled' && prevStatus !== 'cancelled' && ['confirmed', 'staff-confirmed', 'vendor-confirmed', 'in-progress', 'completed'].includes(prevStatus);
+
+  if ((becameConfirmed || becameCancelled) && booking.departureId) {
     const pkg = await Package.findById(booking.package);
     if (pkg && pkg.isGroupTour && pkg.departures) {
       const departure = pkg.departures.find(d => String(d._id) === String(booking.departureId));
       if (departure) {
         const pax = (booking.travellers?.adults || 1) + (booking.travellers?.children || 0);
         
-        if (bookingStatus === 'confirmed') {
+        if (becameConfirmed) {
           departure.bookedSlots = (departure.bookedSlots || 0) + pax;
           if (departure.totalSlots > 0 && departure.bookedSlots >= departure.totalSlots) {
             departure.status = 'sold-out';
           }
-        } else if (bookingStatus === 'cancelled') {
+        } else if (becameCancelled) {
           departure.bookedSlots = Math.max(0, (departure.bookedSlots || 0) - pax);
           if (departure.status === 'sold-out' && (departure.totalSlots === 0 || departure.bookedSlots < departure.totalSlots)) {
             departure.status = 'available';

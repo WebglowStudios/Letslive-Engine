@@ -413,6 +413,13 @@ export const recalculateOperation = asyncHandler(async (req: Request, res: Respo
   const paxCount = Math.max(1, totalAdults + totalChildren);
 
   const priceUnit = ((operation as any).priceUnit || pkg?.priceUnit || 'person').toLowerCase();
+  const matchedDeparture = (operation.departureId && pkg?.isGroupTour && Array.isArray(pkg?.departures))
+    ? pkg.departures.find((d: any) => String(d._id) === String(operation.departureId))
+    : null;
+  const effectivePkgPrice = (matchedDeparture && matchedDeparture.price > 0)
+    ? matchedDeparture.price
+    : (pkg?.price || 0);
+
   let unitMultiplier = 1;
   if (priceUnit === 'couple') {
     unitMultiplier = Math.max(1, Math.ceil(paxCount / 2));
@@ -474,9 +481,9 @@ export const recalculateOperation = asyncHandler(async (req: Request, res: Respo
     const finalMerged = Math.max(mergedMilestones, mergedBase);
     computedHotel = 0;
     computedLand = finalMerged;
-  } else if (hotelSelling === 0 && actSelling === 0 && pkg?.price) {
+  } else if (hotelSelling === 0 && actSelling === 0 && effectivePkgPrice) {
     // If Hotel and Land are not explicitly itemized in ops and exceed the package price, reconcile to avoid duplicate counting
-    const pkgTotalAvailable = (pkg.price || 0) * unitMultiplier;
+    const pkgTotalAvailable = effectivePkgPrice * unitMultiplier;
     const availableForHotelAndLand = Math.max(0, pkgTotalAvailable - computedFlight);
     if (computedHotel + computedLand > availableForHotelAndLand) {
       if (landMilestonesTotal > 0 && hotelMilestonesTotal === 0) {
@@ -499,8 +506,8 @@ export const recalculateOperation = asyncHandler(async (req: Request, res: Respo
   const computedMisc = operation.miscTotal || miscChargesSum;
 
   let computedPackageRemaining = 0;
-  if (computedHotel === 0 && computedLand === 0 && pkg?.price) {
-    const rawRem = Math.max(0, (pkg.price || 0) - (pkg.flightPrice || 0) - (pkg.visaPrice || 0));
+  if (computedHotel === 0 && computedLand === 0 && effectivePkgPrice) {
+    const rawRem = Math.max(0, effectivePkgPrice - (pkg?.flightPrice || 0) - (pkg?.visaPrice || 0));
     computedPackageRemaining = rawRem * unitMultiplier;
   }
 
@@ -1519,7 +1526,10 @@ export const notifyCustomerPayment = asyncHandler(async (req: Request, res: Resp
 export const getFinanceOverview = asyncHandler(async (_req: Request, res: Response) => {
   const [vendorAgg, customerAgg, urgentCount] = await Promise.all([
     VendorPayment.aggregate([{ $group: { _id: null, totalPayable: { $sum: '$amount' }, totalPaid: { $sum: '$paidAmount' }, pending: { $sum: { $subtract: ['$amount', '$paidAmount'] } } } }]),
-    CustomerPayment.aggregate([{ $group: { _id: null, totalReceivable: { $sum: '$amount' }, totalReceived: { $sum: '$paidAmount' }, pending: { $sum: { $subtract: ['$amount', '$paidAmount'] } } } }]),
+    CustomerPayment.aggregate([
+      { $match: { status: { $ne: 'cancelled' } } },
+      { $group: { _id: null, totalReceivable: { $sum: '$amount' }, totalReceived: { $sum: '$paidAmount' }, pending: { $sum: { $subtract: ['$amount', '$paidAmount'] } } } },
+    ]),
     VendorPayment.countDocuments({ isUrgent: true, status: { $ne: 'paid' } }),
   ]);
   const vendor = vendorAgg[0] || { totalPayable: 0, totalPaid: 0, pending: 0 };
@@ -1538,6 +1548,7 @@ export const getSalespersonStats = asyncHandler(async (_req: Request, res: Respo
   const stats = await Operation.aggregate([
     {
       $match: {
+        status: { $ne: 'cancelled' },
         $or: [
           { salesperson: { $exists: true, $ne: null } },
           { assignedTo: { $exists: true, $ne: null } },

@@ -10,6 +10,7 @@ import { asyncHandler } from '../middleware/asyncHandler.js';
 import { AppError } from '../middleware/errorHandler.js';
 import { logActivity } from '../utils/logActivity.js';
 import { cascadePackageDateUpdate } from '../utils/dateSync.js';
+import { buildGroupBookingSummary } from '../utils/customBookingHelper.js';
 
 // @desc    Get all packages with filtering, search, sort, pagination
 // @route   GET /api/packages
@@ -218,6 +219,10 @@ export const getPackageBySlug = asyncHandler(async (req: Request, res: Response)
   }
   if (handlerName) {
     pkgObj.preparedBy = handlerName;
+  }
+
+  if (pkg.isCustom) {
+    (pkgObj as any).groupBookingSummary = await buildGroupBookingSummary(pkg as any);
   }
 
   res.status(200).json({
