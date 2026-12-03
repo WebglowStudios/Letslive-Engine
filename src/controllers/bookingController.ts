@@ -111,6 +111,72 @@ export const createBooking = asyncHandler(async (req: Request, res: Response) =>
     throw new AppError('Package not found', 404);
   }
 
+  // Handle explicit balance payment intent on an existing shared custom itinerary booking
+  // BEFORE running new-traveller passport/PAN/amount calculations, so paying remaining dues
+  // never adds a duplicate traveller or increases the total amount.
+  if (req.body.paymentIntent === 'pay-balance') {
+    if (!pkg.isCustom) {
+      throw new AppError('Shared balance payment checkout is only supported for custom itinerary links.', 400);
+    }
+    const existingBooking = await findActiveBookingForCustomPackage(pkg._id);
+    if (!existingBooking) {
+      throw new AppError('No active booking found for this itinerary. Please confirm your initial booking first.', 400);
+    }
+    const remainingAmount = Math.max(0, (existingBooking.totalAmount || 0) - (existingBooking.paidAmount || 0));
+    if (remainingAmount <= 0) {
+      throw new AppError('This booking has already been fully paid. No remaining balance is due.', 400);
+    }
+
+    const joinToken = crypto.randomBytes(16).toString('hex');
+    const forTravellerName = typeof req.body.forTravellerName === 'string'
+      ? req.body.forTravellerName.trim().slice(0, 120)
+      : undefined;
+
+    const joinEntry = {
+      token: joinToken,
+      user: userId,
+      intent: 'pay-balance' as const,
+      forTravellerName: forTravellerName || 'Whole Group',
+      primaryTraveller: req.body.primaryTraveller || {},
+      travellers: { adults: 0, children: 0, infants: 0 },
+      travellersDetails: [],
+      contactPhone: req.body.contactPhone || req.body.primaryTraveller?.phone,
+      contactEmail: req.body.contactEmail || req.body.primaryTraveller?.email,
+      specialRequests: req.body.specialRequests,
+      totalAmountDelta: 0,
+      createdAt: new Date(),
+    };
+
+    const cutoff = Date.now() - 48 * 60 * 60 * 1000;
+    const freshPending = (existingBooking.pendingJoiners || []).filter(
+      (j: any) => new Date(j.createdAt).getTime() >= cutoff
+    );
+    freshPending.push(joinEntry as any);
+    existingBooking.pendingJoiners = freshPending as any;
+    await existingBooking.save();
+
+    const summary = await buildGroupBookingSummary(pkg as any, existingBooking);
+
+    res.status(200).json({
+      status: 'success',
+      joinedExisting: true,
+      paymentIntent: 'pay-balance',
+      joinToken,
+      totalAmountDelta: 0,
+      groupBookingSummary: summary,
+      data: {
+        _id: existingBooking._id,
+        bookingId: existingBooking.bookingId,
+        totalAmount: existingBooking.totalAmount || 0,
+        paidAmount: existingBooking.paidAmount || 0,
+        remainingAmount,
+        paymentStatus: existingBooking.paymentStatus,
+        bookingStatus: existingBooking.bookingStatus,
+      },
+    });
+    return;
+  }
+
   const adults = travellers?.adults || 1;
   const children = travellers?.children || 0;
   const infants = travellers?.infants || 0;
@@ -187,7 +253,7 @@ export const createBooking = asyncHandler(async (req: Request, res: Response) =>
     const couplesCount = Math.max(1, Math.ceil(paxTotal / 2));
     totalAmount = basePrice * couplesCount + hotelUpgradeTotal;
   }
-  
+
   let discountAmount = 0;
   let appliedCouponCode = undefined;
 
@@ -202,7 +268,7 @@ export const createBooking = asyncHandler(async (req: Request, res: Response) =>
         }
         if (coupon.minOrderValue && totalAmount < coupon.minOrderValue) isValid = false;
         if (coupon.usageLimit && coupon.usedCount >= coupon.usageLimit) isValid = false;
-        
+
         if (isValid) {
           if (coupon.type === 'percentage') {
             discountAmount = (totalAmount * coupon.value) / 100;
@@ -211,10 +277,10 @@ export const createBooking = asyncHandler(async (req: Request, res: Response) =>
             discountAmount = coupon.value;
           }
           if (discountAmount > totalAmount) discountAmount = totalAmount;
-          
+
           totalAmount -= discountAmount;
           appliedCouponCode = coupon.code;
-          
+
           coupon.usedCount += 1;
           await coupon.save();
         }
@@ -236,6 +302,12 @@ export const createBooking = asyncHandler(async (req: Request, res: Response) =>
       const netNewTravellers = incomingDetailsList.filter(
         (td: any) => findMatchingTravellerIndex(existingDetailsList, td) === -1
       );
+      if (incomingDetailsList.length > 0 && netNewTravellers.length === 0) {
+        throw new AppError(
+          'This traveller is already listed on the booking. Please use "Pay Full Balance" or "Pay Partial Amount" instead of adding a duplicate traveller.',
+          400
+        );
+      }
       const incomingCount = incomingDetailsList.length > 0
         ? netNewTravellers.length
         : (adults + children);
@@ -248,8 +320,15 @@ export const createBooking = asyncHandler(async (req: Request, res: Response) =>
           (existingBooking.travellers?.adults || 1) + (existingBooking.travellers?.children || 0)
         );
         const projectedPax = existingNamedCount + incomingCount;
-        if (projectedPax > alreadyBilledPax && pkg.extraPersonPrice) {
-          totalAmountDelta = (projectedPax - alreadyBilledPax) * pkg.extraPersonPrice;
+        if (projectedPax > alreadyBilledPax) {
+          if (pkg.extraPersonPrice && pkg.extraPersonPrice > 0) {
+            totalAmountDelta = (projectedPax - alreadyBilledPax) * pkg.extraPersonPrice;
+          } else {
+            throw new AppError(
+              'Maximum included traveller capacity for this group package has been reached. Please contact our team to add extra travellers.',
+              400
+            );
+          }
         }
       } else if (pkg.priceUnit === 'couple') {
         const preDiscountBase = (existingBooking.totalAmount || 0) + (existingBooking.discountAmount || 0) - (existingBooking.hotelUpgradeTotal || 0);
@@ -278,6 +357,76 @@ export const createBooking = asyncHandler(async (req: Request, res: Response) =>
       const effectiveTotal = (existingBooking.totalAmount || 0) + totalAmountDelta;
       const remainingAmount = Math.max(0, effectiveTotal - (existingBooking.paidAmount || 0));
 
+      if (remainingAmount <= 0 && totalAmountDelta === 0 && netNewTravellers.length > 0) {
+        // Booking is already paid for this included/billed slot (e.g., Pooja adding family member on a paid group package).
+        // Add the traveller details immediately with ₹0 due instead of demanding a duplicate payment.
+        const existingDetails = [...(existingBooking.travellersDetails || [])];
+        for (const td of netNewTravellers) {
+          const placeholderIdx = existingDetails.findIndex((e) => isPlaceholderTravellerName(e?.name));
+          if (placeholderIdx !== -1) {
+            existingDetails[placeholderIdx] = td;
+          } else {
+            existingDetails.push(td);
+          }
+        }
+        existingBooking.travellersDetails = existingDetails;
+        const namedAdults = existingDetails.filter((t) => t.type !== 'child' && t.type !== 'infant').length;
+        const namedChildren = existingDetails.filter((t) => t.type === 'child').length;
+        const namedInfants = existingDetails.filter((t) => t.type === 'infant').length;
+        existingBooking.travellers = {
+          adults: Math.max(1, namedAdults),
+          children: namedChildren,
+          infants: namedInfants,
+        };
+        await existingBooking.save();
+
+        const existingOp = await Operation.findOne({
+          $or: [{ bookings: existingBooking._id }, { booking: existingBooking._id }],
+        });
+        if (existingOp) {
+          const totalPaxNow = existingDetails.length || ((existingBooking.travellers.adults || 1) + (existingBooking.travellers.children || 0) + (existingBooking.travellers.infants || 0));
+          const custIdx = existingOp.bookings?.findIndex((b: any) => String(b) === String(existingBooking._id));
+          if (custIdx !== undefined && custIdx !== -1 && existingOp.customers?.[custIdx]) {
+            existingOp.customers[custIdx].pax = totalPaxNow;
+            existingOp.customers[custIdx].adults = existingBooking.travellers.adults;
+            existingOp.customers[custIdx].children = existingBooking.travellers.children;
+            existingOp.markModified('customers');
+          } else if ((existingOp.bookings?.length || 0) <= 1 && existingOp.customers && existingOp.customers.length > 0) {
+            existingOp.customers[0].pax = totalPaxNow;
+            existingOp.customers[0].adults = existingBooking.travellers.adults;
+            existingOp.customers[0].children = existingBooking.travellers.children;
+            existingOp.markModified('customers');
+          }
+          if ((existingOp.bookings?.length || 0) <= 1 && existingOp.customer) {
+            existingOp.customer.pax = totalPaxNow;
+            existingOp.customer.adults = existingBooking.travellers.adults;
+            existingOp.customer.children = existingBooking.travellers.children;
+            existingOp.markModified('customer');
+          }
+          await existingOp.save();
+        }
+
+        const summary = await buildGroupBookingSummary(pkg as any, existingBooking);
+        res.status(200).json({
+          status: 'success',
+          joinedExisting: true,
+          addedDirectlyFreeSlot: true,
+          paymentIntent: 'add-traveller',
+          totalAmountDelta: 0,
+          groupBookingSummary: summary,
+          data: {
+            _id: existingBooking._id,
+            bookingId: existingBooking.bookingId,
+            totalAmount: existingBooking.totalAmount || 0,
+            paidAmount: existingBooking.paidAmount || 0,
+            remainingAmount: 0,
+            paymentStatus: existingBooking.paymentStatus,
+            bookingStatus: existingBooking.bookingStatus,
+          },
+        });
+        return;
+      }
+
       if (remainingAmount <= 0) {
         throw new AppError(
           'This custom itinerary booking has already been fully paid. No duplicate payment is needed.',
@@ -289,6 +438,7 @@ export const createBooking = asyncHandler(async (req: Request, res: Response) =>
       const joinEntry = {
         token: joinToken,
         user: userId,
+        intent: 'add-traveller' as const,
         primaryTraveller: req.body.primaryTraveller || {},
         travellers: { adults, children, infants },
         travellersDetails: Array.isArray(req.body.travellersDetails) ? req.body.travellersDetails : [],
@@ -312,6 +462,7 @@ export const createBooking = asyncHandler(async (req: Request, res: Response) =>
       res.status(200).json({
         status: 'success',
         joinedExisting: true,
+        paymentIntent: 'add-traveller',
         joinToken,
         totalAmountDelta,
         groupBookingSummary: summary,
@@ -364,8 +515,22 @@ export const createBooking = asyncHandler(async (req: Request, res: Response) =>
     enquiryId = String(newEnquiry._id);
   }
 
+  // Clean up any stale unpaid abandoned online checkout drafts by this user for the same package
+  await Booking.deleteMany({
+    user: userId,
+    package: pkg._id,
+    bookingSource: 'online',
+    bookingStatus: 'pending',
+    paymentStatus: 'pending',
+    paidAmount: 0,
+  });
+
+  // Record the exact passenger counts added via the booking link
+  const storedTravellers = { adults, children, infants };
+
   const booking = await Booking.create({
     ...req.body,
+    travellers: storedTravellers,
     user: userId,
     destination: pkg.destination,
     enquiry: enquiryId,
@@ -539,23 +704,23 @@ export const createManualBooking = asyncHandler(async (req: Request, res: Respon
 
     const timelineEvent = needsApproval
       ? {
-          type: 'status_change',
-          title: `Booking #${refCode} Created (Pending Finance)`,
-          description: `Manual booking created by ${staffName}. ${paymentNote} (Total: ₹${totalAmount.toLocaleString('en-IN')}). Awaiting finance approval before converting lead.`,
-          by: staffId,
-          byName: staffName,
-          date: new Date(),
-          meta: { bookingId: booking._id, totalAmount, paid, mode: offlinePayment?.mode, pendingApproval: true },
-        }
+        type: 'status_change',
+        title: `Booking #${refCode} Created (Pending Finance)`,
+        description: `Manual booking created by ${staffName}. ${paymentNote} (Total: ₹${totalAmount.toLocaleString('en-IN')}). Awaiting finance approval before converting lead.`,
+        by: staffId,
+        byName: staffName,
+        date: new Date(),
+        meta: { bookingId: booking._id, totalAmount, paid, mode: offlinePayment?.mode, pendingApproval: true },
+      }
       : {
-          type: 'converted',
-          title: `Lead converted! Booking #${refCode}`,
-          description: `Manual booking created by ${staffName}. ${paymentNote} (Total: ₹${totalAmount.toLocaleString('en-IN')})`,
-          by: staffId,
-          byName: staffName,
-          date: new Date(),
-          meta: { bookingId: booking._id, totalAmount, paid, mode: offlinePayment?.mode, pendingApproval: false },
-        };
+        type: 'converted',
+        title: `Lead converted! Booking #${refCode}`,
+        description: `Manual booking created by ${staffName}. ${paymentNote} (Total: ₹${totalAmount.toLocaleString('en-IN')})`,
+        by: staffId,
+        byName: staffName,
+        date: new Date(),
+        meta: { bookingId: booking._id, totalAmount, paid, mode: offlinePayment?.mode, pendingApproval: false },
+      };
 
     await Enquiry.findByIdAndUpdate(enquiryId, {
       ...updateDoc,
@@ -606,15 +771,29 @@ export const createManualBooking = asyncHandler(async (req: Request, res: Respon
 });
 
 export const getUserBookings = asyncHandler(async (req: Request, res: Response) => {
-  const bookings = await Booking.find({ user: req.user!._id })
+  const rawBookings = await Booking.find({
+    user: req.user!._id,
+    // Hide abandoned unpaid online checkout drafts (paidAmount: 0, pending status & payment)
+    // so dropped payment attempts never appear as duplicate bookings alongside real trips.
+    $nor: [
+      {
+        bookingSource: 'online',
+        bookingStatus: 'pending',
+        paymentStatus: 'pending',
+        paidAmount: { $lte: 0 },
+      },
+    ],
+  })
     .populate({
       path: 'package',
-      select: 'name slug images duration isInternational visaIncluded flightsIncluded trainsIncluded hideTrainInfo destination customDestinationText',
+      select: 'name slug images duration isInternational visaIncluded flightsIncluded trainsIncluded hideTrainInfo destination customDestinationText priceUnit adultCount childCount',
       populate: { path: 'destination', select: 'name slug country region' },
     })
     .populate('destination', 'name slug')
     .sort({ createdAt: -1 })
     .lean();
+
+  const bookings = rawBookings;
 
   const Operation = (await import('../models/Operation.js')).default;
   const bookingIds = bookings.map(b => b._id);
@@ -626,17 +805,19 @@ export const getUserBookings = asyncHandler(async (req: Request, res: Response) 
   }).select('status voucherGenerated bookings booking').lean();
 
   const enhanced = bookings.map((b: any) => {
-    const op = operations.find(o => 
+    const op = operations.find(o =>
       (o.bookings && o.bookings.some(bid => String(bid) === String(b._id))) ||
       (o.booking && String(o.booking) === String(b._id))
     );
     const opStatus = op?.status;
-    const isVendorConfirmed = opStatus === 'vendor-confirmed' || 
-      b.bookingStatus === 'vendor-confirmed' || 
-      ['in-progress', 'completed'].includes(opStatus || '') || 
+    const isVendorConfirmed = opStatus === 'vendor-confirmed' ||
+      b.bookingStatus === 'vendor-confirmed' ||
+      ['in-progress', 'completed'].includes(opStatus || '') ||
       Boolean(op?.voucherGenerated);
     return {
       ...b,
+      // Explicitly preserve status since .lean() omits Mongoose virtuals
+      status: b.status || b.bookingStatus || 'pending',
       operationStatus: opStatus || null,
       isVendorConfirmed,
     };
@@ -682,7 +863,7 @@ export const getBookingById = asyncHandler(async (req: Request, res: Response) =
   // Synchronize paidAmount with actual CustomerPayment cards if they exist
   const CustomerPayment = (await import('../models/CustomerPayment.js')).default;
   const Operation = (await import('../models/Operation.js')).default;
-  
+
   let payments: any[] = [];
   const operation = await Operation.findOne({
     $or: [{ bookings: booking._id }, { booking: booking._id }]
@@ -698,7 +879,7 @@ export const getBookingById = asyncHandler(async (req: Request, res: Response) =
   } else {
     payments = await CustomerPayment.find({ booking: booking._id });
   }
-  
+
   if (payments.length > 0) {
     const totalPaidFromCards = payments.reduce((sum, p) => sum + (p.paidAmount || 0), 0);
     if (booking.paidAmount !== totalPaidFromCards) {
@@ -711,7 +892,7 @@ export const getBookingById = asyncHandler(async (req: Request, res: Response) =
         booking.paymentStatus = 'pending';
       }
       await Booking.updateOne(
-        { _id: booking._id }, 
+        { _id: booking._id },
         { $set: { paidAmount: booking.paidAmount, paymentStatus: booking.paymentStatus } }
       );
     }
@@ -913,14 +1094,14 @@ export const getBookingVoucherData = asyncHandler(async (req: Request, res: Resp
   const adultsFromDetails = bkgDetails.filter((t: any) => t.type === 'adult').length;
   const childrenFromDetails = bkgDetails.filter((t: any) => t.type === 'child').length;
 
-  const adults = booking.travellers?.adults 
-    ?? leadCustomer?.adults 
-    ?? (adultsFromDetails > 0 ? adultsFromDetails : undefined) 
+  const adults = booking.travellers?.adults
+    ?? leadCustomer?.adults
+    ?? (adultsFromDetails > 0 ? adultsFromDetails : undefined)
     ?? pkg?.adultCount;
 
-  const children = booking.travellers?.children 
-    ?? leadCustomer?.children 
-    ?? (childrenFromDetails > 0 ? childrenFromDetails : undefined) 
+  const children = booking.travellers?.children
+    ?? leadCustomer?.children
+    ?? (childrenFromDetails > 0 ? childrenFromDetails : undefined)
     ?? pkg?.childCount;
 
   const totalPax = (adults !== undefined || children !== undefined)
@@ -1165,7 +1346,7 @@ export const updateBookingStatus = asyncHandler(async (req: Request, res: Respon
   } else if (paymentStatus) {
     booking.paymentStatus = paymentStatus;
   }
-  
+
   await booking.save();
 
   // Handle Group Tour Slots Update only when crossing confirmed <-> cancelled boundaries
@@ -1178,7 +1359,7 @@ export const updateBookingStatus = asyncHandler(async (req: Request, res: Respon
       const departure = pkg.departures.find(d => String(d._id) === String(booking.departureId));
       if (departure) {
         const pax = (booking.travellers?.adults || 1) + (booking.travellers?.children || 0);
-        
+
         if (becameConfirmed) {
           departure.bookedSlots = (departure.bookedSlots || 0) + pax;
           if (departure.totalSlots > 0 && departure.bookedSlots >= departure.totalSlots) {
@@ -1298,32 +1479,48 @@ export const updateBookingPassengers = asyncHandler(async (req: Request, res: Re
     throw new AppError('Booking not found', 404);
   }
 
-  // Update booking
-  booking.travellersDetails = sanitizeTravellersDetails(travellersDetails);
+  // Update booking passenger details & sync exact pax counts from added passengers
+  const sanitizedDetails = sanitizeTravellersDetails(travellersDetails);
+  booking.travellersDetails = sanitizedDetails;
+  if (sanitizedDetails.length > 0) {
+    const detAdults = sanitizedDetails.filter((t: any) => t.type !== 'child' && t.type !== 'infant').length;
+    const detChildren = sanitizedDetails.filter((t: any) => t.type === 'child').length;
+    const detInfants = sanitizedDetails.filter((t: any) => t.type === 'infant').length;
+    booking.travellers = {
+      adults: Math.max(1, detAdults),
+      children: detChildren,
+      infants: detInfants,
+    };
+  }
   await booking.save();
 
-  // Find associated operation and sync pax
+  // Find associated operation and sync pax directly from actual added passengers
   const op = await Operation.findOne({ $or: [{ bookings: id }, { booking: id }] } as any);
   if (op) {
-    const pkg = booking.package as any;
-    const packageBasePax = (pkg?.adultCount || 0) + (pkg?.childCount || 0);
-    const bookingTravellers = (booking.travellers?.adults || 1) + (booking.travellers?.children || 0);
-    const enteredPax = travellersDetails.length;
-    
-    const maxPax = Math.max(packageBasePax, bookingTravellers, enteredPax, 1);
-    const maxAdults = Math.max(pkg?.adultCount || booking.travellers?.adults || 1, travellersDetails.filter((t: any) => t.type === 'adult').length);
-    const maxChildren = Math.max(pkg?.childCount || booking.travellers?.children || 0, travellersDetails.filter((t: any) => t.type === 'child').length);
+    const newAdults = booking.travellers?.adults || 1;
+    const newChildren = booking.travellers?.children || 0;
+    const newPax = sanitizedDetails.length > 0
+      ? sanitizedDetails.length
+      : Math.max(1, newAdults + newChildren + (booking.travellers?.infants || 0));
 
-    if (op.customers && op.customers.length > 0 && op.bookings.length <= 1) {
-      op.customers[0].pax = maxPax;
-      op.customers[0].adults = maxAdults;
-      op.customers[0].children = maxChildren;
+    const custIndex = op.bookings?.findIndex((b: any) => String(b) === String(id));
+    if (custIndex !== undefined && custIndex !== -1 && op.customers?.[custIndex]) {
+      op.customers[custIndex].pax = newPax;
+      op.customers[custIndex].adults = newAdults;
+      op.customers[custIndex].children = newChildren;
       op.markModified('customers');
       await op.save();
-    } else if ((op as any).customer) {
-      (op as any).customer.pax = maxPax;
-      (op as any).customer.adults = maxAdults;
-      (op as any).customer.children = maxChildren;
+    } else if (op.customers && op.customers.length > 0 && (op.bookings?.length || 0) <= 1) {
+      op.customers[0].pax = newPax;
+      op.customers[0].adults = newAdults;
+      op.customers[0].children = newChildren;
+      op.markModified('customers');
+      await op.save();
+    }
+    if ((op.bookings?.length || 0) <= 1 && (op as any).customer) {
+      (op as any).customer.pax = newPax;
+      (op as any).customer.adults = newAdults;
+      (op as any).customer.children = newChildren;
       op.markModified('customer');
       await op.save();
     }

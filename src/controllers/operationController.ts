@@ -466,6 +466,11 @@ export const recalculateOperation = asyncHandler(async (req: Request, res: Respo
         : (rawLand > 0 ? rawLand * unitMultiplier : 0));
   let computedLand = Math.max(baseLand, landMilestonesTotal);
 
+  const baseVisa = (operation as any).customPricing?.visaPrice !== undefined
+    ? ((operation as any).customPricing.visaPrice || 0) * (priceUnit === 'group' ? 1 : unitMultiplier)
+    : ((pkg?.visaPrice || 0) * unitMultiplier);
+  const computedVisa = Math.max(baseVisa, visaMilestonesTotal);
+
   // Check if Hotel and Land are merged in the package or handled by a combined "Land & Stay" / "Stay & Activities" milestone
   const hasMergedHotelLandMilestone = customerPayments.some((p: any) => {
     const m = (p.milestone || '').toLowerCase();
@@ -474,17 +479,24 @@ export const recalculateOperation = asyncHandler(async (req: Request, res: Respo
   });
   const isHotelLandMerged = Boolean((pkg?.mergeHotelAndActivity && (hotelSelling === 0 || actSelling === 0)) || hasMergedHotelLandMilestone);
 
+  const pkgTotalAvailable = effectivePkgPrice ? effectivePkgPrice * unitMultiplier : 0;
+  const availableForHotelAndLand = effectivePkgPrice
+    ? Math.max(0, pkgTotalAvailable - computedFlight - computedVisa)
+    : 0;
+
   if (isHotelLandMerged) {
     // Hotel and Land are bundled together into a single component (e.g. "Land & Stay")
     const mergedMilestones = hotelMilestonesTotal + landMilestonesTotal;
-    const mergedBase = Math.max(baseHotel, baseLand);
+    let mergedBase = Math.max(baseHotel, baseLand);
+    // Avoid double-counting visaPrice if customPricing.landPrice/pkg.landCost bundled visa inside land
+    if (hotelSelling === 0 && actSelling === 0 && effectivePkgPrice && mergedBase > availableForHotelAndLand && mergedMilestones <= availableForHotelAndLand) {
+      mergedBase = availableForHotelAndLand;
+    }
     const finalMerged = Math.max(mergedMilestones, mergedBase);
     computedHotel = 0;
     computedLand = finalMerged;
   } else if (hotelSelling === 0 && actSelling === 0 && effectivePkgPrice) {
-    // If Hotel and Land are not explicitly itemized in ops and exceed the package price, reconcile to avoid duplicate counting
-    const pkgTotalAvailable = effectivePkgPrice * unitMultiplier;
-    const availableForHotelAndLand = Math.max(0, pkgTotalAvailable - computedFlight);
+    // If Hotel and Land are not explicitly itemized in ops and exceed the remaining package price, reconcile to avoid duplicate counting
     if (computedHotel + computedLand > availableForHotelAndLand) {
       if (landMilestonesTotal > 0 && hotelMilestonesTotal === 0) {
         computedHotel = Math.max(0, availableForHotelAndLand - computedLand);
@@ -495,11 +507,6 @@ export const recalculateOperation = asyncHandler(async (req: Request, res: Respo
       }
     }
   }
-
-  const baseVisa = (operation as any).customPricing?.visaPrice !== undefined
-    ? ((operation as any).customPricing.visaPrice || 0) * (priceUnit === 'group' ? 1 : unitMultiplier)
-    : ((pkg?.visaPrice || 0) * unitMultiplier);
-  const computedVisa = Math.max(baseVisa, visaMilestonesTotal);
 
   const computedInsurance = (operation as any).customPricing?.insurancePrice ?? operation.insuranceCost ?? 0;
   const miscChargesSum = ((operation as any).miscCharges || []).reduce((s: number, c: any) => s + (c.amount || 0), 0);
@@ -1617,7 +1624,7 @@ export const addOperationPassenger = asyncHandler(async (req: Request, res: Resp
     // 1. Add passenger to booking travellersDetails
     booking.travellersDetails = [...(booking.travellersDetails || []), sanitizedPassenger];
     
-    // Calculate actual passenger counts from details vs existing booked counts
+    // Calculate exact passenger counts directly from passengers added on this booking
     const allDetails = booking.travellersDetails || [];
     const adultDetailsCount = allDetails.filter((p: any) => p.type !== 'child' && p.type !== 'infant').length;
     const childDetailsCount = allDetails.filter((p: any) => p.type === 'child').length;
@@ -1626,13 +1633,12 @@ export const addOperationPassenger = asyncHandler(async (req: Request, res: Resp
     booking.travellers = booking.travellers || { adults: 1, children: 0, infants: 0 };
     const prevPax = (booking.travellers.adults || 0) + (booking.travellers.children || 0);
 
-    // Use Math.max to prevent inflating counts for group bookings where pax was already booked
-    booking.travellers.adults = Math.max(booking.travellers.adults || 0, adultDetailsCount);
-    booking.travellers.children = Math.max(booking.travellers.children || 0, childDetailsCount);
-    booking.travellers.infants = Math.max(booking.travellers.infants || 0, infantDetailsCount);
+    booking.travellers.adults = Math.max(1, adultDetailsCount);
+    booking.travellers.children = childDetailsCount;
+    booking.travellers.infants = infantDetailsCount;
 
     const newPax = (booking.travellers.adults || 0) + (booking.travellers.children || 0);
-    const totalWithInfants = newPax + (booking.travellers.infants || 0);
+    const totalWithInfants = allDetails.length || (newPax + (booking.travellers.infants || 0));
 
     // 2. Financial Bookkeeping: ONLY bill if explicitly requested
     if (shouldBillExtra && totalPassengerExtra > 0) {
@@ -1697,17 +1703,17 @@ export const addOperationPassenger = asyncHandler(async (req: Request, res: Resp
 
     await booking.save();
     
-    // Update pax in operation customers array
+    // Update pax in operation customers array directly from updated passenger count
     const custIndex = operation.bookings?.findIndex((b: any) => String(b) === String(bookingId));
     if (custIndex !== undefined && custIndex !== -1 && operation.customers[custIndex]) {
-       operation.customers[custIndex].pax = Math.max(operation.customers[custIndex].pax || 0, totalWithInfants);
-       operation.customers[custIndex].adults = Math.max(operation.customers[custIndex].adults || 0, booking.travellers.adults || 0);
-       operation.customers[custIndex].children = Math.max(operation.customers[custIndex].children || 0, booking.travellers.children || 0);
+       operation.customers[custIndex].pax = totalWithInfants;
+       operation.customers[custIndex].adults = booking.travellers.adults || 1;
+       operation.customers[custIndex].children = booking.travellers.children || 0;
        operation.markModified('customers');
     } else if ((operation as any).customer) {
-       (operation as any).customer.pax = Math.max((operation as any).customer.pax || 0, totalWithInfants);
-       (operation as any).customer.adults = Math.max((operation as any).customer.adults || 0, booking.travellers.adults || 0);
-       (operation as any).customer.children = Math.max((operation as any).customer.children || 0, booking.travellers.children || 0);
+       (operation as any).customer.pax = totalWithInfants;
+       (operation as any).customer.adults = booking.travellers.adults || 1;
+       (operation as any).customer.children = booking.travellers.children || 0;
        operation.markModified('customer');
     }
 

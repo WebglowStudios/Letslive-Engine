@@ -73,11 +73,12 @@ export const createOrder = asyncHandler(async (req: Request, res: Response) => {
   };
 
   const paymentConfig = pkg?.paymentConfig;
-  const totalAmount = booking.totalAmount + (joiner?.totalAmountDelta || 0);
+  const joinAmountDelta = joiner?.intent === 'pay-balance' ? 0 : (joiner?.totalAmountDelta || 0);
+  const totalAmount = booking.totalAmount + joinAmountDelta;
   const alreadyPaid = booking.paidAmount || 0;
   const outstanding = Math.max(0, totalAmount - alreadyPaid);
 
-  if (booking.paymentStatus === 'paid' && (!joiner?.totalAmountDelta || joiner.totalAmountDelta <= 0)) {
+  if (booking.paymentStatus === 'paid' && joinAmountDelta <= 0) {
     throw new AppError('This booking is already fully paid', 400);
   }
   if (outstanding <= 0) {
@@ -139,6 +140,8 @@ export const createOrder = asyncHandler(async (req: Request, res: Response) => {
         userId: String(req.user!._id),
         baseAmount: String(chargeAmount),
         ...(joinToken ? { joinToken } : {}),
+        ...(joiner?.intent ? { paymentIntent: joiner.intent } : {}),
+        ...(joiner?.forTravellerName ? { forTravellerName: joiner.forTravellerName } : {}),
       },
     });
   } catch (rzpErr) {
@@ -243,8 +246,13 @@ export const verifyPayment = asyncHandler(async (req: Request, res: Response) =>
       }).catch((err) => console.error('Failed to send booking confirmation:', err));
     }
 
+    const adminLabel = result.appliedJoiner
+      ? (result.appliedJoiner.intent === 'pay-balance'
+          ? `${customerName} (Balance Payment #${booking.bookingId || String(booking._id).slice(-6).toUpperCase()})`
+          : `${customerName} (Joined #${booking.bookingId || String(booking._id).slice(-6).toUpperCase()})`)
+      : customerName;
     sendAdminNewBooking(
-      result.appliedJoiner ? `${customerName} (Joined #${booking.bookingId || String(booking._id).slice(-6).toUpperCase()})` : customerName,
+      adminLabel,
       pkg?.name || 'Package',
       result.creditedAmount || booking.totalAmount,
       booking.travelDate

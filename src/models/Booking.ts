@@ -13,6 +13,8 @@ export interface IPaymentRecord {
 export interface IPendingJoiner {
   token: string;
   user: mongoose.Types.ObjectId;
+  intent?: 'pay-balance' | 'add-traveller';
+  forTravellerName?: string;
   primaryTraveller: {
     firstName: string;
     lastName: string;
@@ -212,6 +214,8 @@ const bookingSchema = new Schema<IBooking>(
       {
         token: { type: String, required: true },
         user: { type: Schema.Types.ObjectId, ref: 'User', required: true },
+        intent: { type: String, enum: ['pay-balance', 'add-traveller'], default: 'add-traveller' },
+        forTravellerName: { type: String },
         primaryTraveller: { type: Schema.Types.Mixed },
         travellers: {
           adults: { type: Number, default: 1 },

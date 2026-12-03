@@ -84,7 +84,7 @@ export interface GroupBookingSummary {
  * Exposes only booking progress + each joined traveller's name, age, and type.
  */
 export async function buildGroupBookingSummary(
-  pkg: { _id: any; isCustom?: boolean; adultCount?: number; childCount?: number },
+  pkg: { _id: any; isCustom?: boolean; adultCount?: number; childCount?: number; price?: number; priceUnit?: string },
   preloadedBooking?: IBooking | null
 ): Promise<GroupBookingSummary | null> {
   if (!pkg?.isCustom) return null;
@@ -119,11 +119,21 @@ export async function buildGroupBookingSummary(
   const paidAmount = booking.paidAmount || 0;
   const remainingAmount = Math.max(0, totalAmount - paidAmount);
   const expectedPax = (pkg.adultCount || 0) + (pkg.childCount || 0) || Math.max(travellersList.length, 1);
-  const billedPax = Math.max(
+  const paxFromTravellers = Math.max(
     (booking.travellers?.adults || 1) + (booking.travellers?.children || 0),
     travellersList.length,
     1
   );
+  const basePrice = pkg.price || 0;
+  const preDiscountBase = totalAmount + (booking.discountAmount || 0) - (booking.hotelUpgradeTotal || 0);
+  let billedPax = paxFromTravellers;
+  if (pkg.priceUnit === 'person' && basePrice > 0) {
+    billedPax = Math.max(billedPax, Math.round(preDiscountBase / basePrice));
+  } else if (pkg.priceUnit === 'couple' && basePrice > 0) {
+    billedPax = Math.max(billedPax, Math.round(preDiscountBase / basePrice) * 2);
+  } else if (pkg.priceUnit === 'group' || pkg.priceUnit === 'family') {
+    billedPax = Math.max(billedPax, expectedPax);
+  }
 
   return {
     hasActiveBooking: true,
@@ -333,7 +343,7 @@ export async function applySuccessfulBookingPayment(params: {
     );
   }
 
-  if (appliedJoiner) {
+  if (appliedJoiner && appliedJoiner.intent !== 'pay-balance') {
     if (appliedJoiner.totalAmountDelta && appliedJoiner.totalAmountDelta > 0) {
       booking.totalAmount = (booking.totalAmount || 0) + appliedJoiner.totalAmountDelta;
     }
@@ -369,14 +379,15 @@ export async function applySuccessfulBookingPayment(params: {
     }
     booking.travellersDetails = existingDetails;
 
-    // Recompute traveller counts accurately from merged details
+    // Recompute traveller counts directly from merged passenger details
     const namedAdults = existingDetails.filter((t) => t.type !== 'child' && t.type !== 'infant').length;
     const namedChildren = existingDetails.filter((t) => t.type === 'child').length;
     const namedInfants = existingDetails.filter((t) => t.type === 'infant').length;
-    booking.travellers = booking.travellers || { adults: 1, children: 0, infants: 0 };
-    booking.travellers.adults = Math.max(booking.travellers.adults || 1, namedAdults);
-    booking.travellers.children = Math.max(booking.travellers.children || 0, namedChildren);
-    booking.travellers.infants = Math.max(booking.travellers.infants || 0, namedInfants);
+    booking.travellers = {
+      adults: existingDetails.length > 0 ? Math.max(1, namedAdults) : (booking.travellers?.adults || 1),
+      children: existingDetails.length > 0 ? namedChildren : (booking.travellers?.children || 0),
+      infants: existingDetails.length > 0 ? namedInfants : (booking.travellers?.infants || 0),
+    };
 
     // Preserve co-traveller PAN & special requests cleanly
     const extraNotes: string[] = [];
@@ -392,9 +403,15 @@ export async function applySuccessfulBookingPayment(params: {
     }
   }
 
-  const payerName = appliedJoiner?.primaryTraveller
+  const rawPayerName = appliedJoiner?.primaryTraveller
     ? `${appliedJoiner.primaryTraveller.firstName || ''} ${appliedJoiner.primaryTraveller.lastName || ''}`.trim()
     : `${booking.primaryTraveller?.firstName || ''} ${booking.primaryTraveller?.lastName || ''}`.trim();
+  const forTarget = appliedJoiner?.forTravellerName && appliedJoiner.forTravellerName !== 'Whole Group'
+    ? appliedJoiner.forTravellerName.trim()
+    : '';
+  const payerName = forTarget && rawPayerName && forTarget.toLowerCase() !== rawPayerName.toLowerCase()
+    ? `${rawPayerName} (for ${forTarget})`
+    : (forTarget || rawPayerName);
   const payerEmail = appliedJoiner?.primaryTraveller?.email
     || appliedJoiner?.contactEmail
     || booking.primaryTraveller?.email
@@ -493,23 +510,25 @@ export async function applySuccessfulBookingPayment(params: {
         }
       }
     } else {
-      // Sync pax & sellingPrice if co-traveller join increased totalAmount (single-booking ops only)
+      // Sync pax & sellingPrice if co-traveller join updated passenger count or totalAmount (single-booking ops only)
       const isSingleBookingOp = (existingOp.bookings?.length || 0) <= 1;
       if (isSingleBookingOp) {
-        const totalPax = (booking.travellers?.adults || 1) + (booking.travellers?.children || 0);
+        const totalPax = (booking.travellersDetails?.length || 0) > 0
+          ? booking.travellersDetails.length
+          : (booking.travellers?.adults || 1) + (booking.travellers?.children || 0) + (booking.travellers?.infants || 0);
         if (appliedJoiner?.totalAmountDelta && appliedJoiner.totalAmountDelta > 0) {
           existingOp.sellingPrice = booking.totalAmount;
         }
         if (existingOp.customers && existingOp.customers.length > 0) {
-          existingOp.customers[0].pax = Math.max(existingOp.customers[0].pax || 0, totalPax);
-          existingOp.customers[0].adults = Math.max(existingOp.customers[0].adults || 0, booking.travellers?.adults || 1);
-          existingOp.customers[0].children = Math.max(existingOp.customers[0].children || 0, booking.travellers?.children || 0);
+          existingOp.customers[0].pax = Math.max(1, totalPax);
+          existingOp.customers[0].adults = booking.travellers?.adults || 1;
+          existingOp.customers[0].children = booking.travellers?.children || 0;
           existingOp.markModified('customers');
         }
         if (existingOp.customer) {
-          existingOp.customer.pax = Math.max(existingOp.customer.pax || 0, totalPax);
-          existingOp.customer.adults = Math.max(existingOp.customer.adults || 0, booking.travellers?.adults || 1);
-          existingOp.customer.children = Math.max(existingOp.customer.children || 0, booking.travellers?.children || 0);
+          existingOp.customer.pax = Math.max(1, totalPax);
+          existingOp.customer.adults = booking.travellers?.adults || 1;
+          existingOp.customer.children = booking.travellers?.children || 0;
           existingOp.markModified('customer');
         }
         await existingOp.save();
@@ -528,17 +547,24 @@ export async function applySuccessfulBookingPayment(params: {
       // Record co-traveller payment on linked Enquiry without changing bookingRef/unifiedBookingId
       if (booking.enquiry && appliedJoiner) {
         const refCode = booking.bookingId || String(booking._id).slice(-6).toUpperCase();
+        const isBalancePay = appliedJoiner.intent === 'pay-balance';
+        const noteText = isBalancePay
+          ? `${payerName || 'Customer'} paid ₹${creditedAmount.toLocaleString('en-IN')} toward pending balance of Booking #${refCode} (Total paid: ₹${booking.paidAmount.toLocaleString('en-IN')} / ₹${booking.totalAmount.toLocaleString('en-IN')}).`
+          : `${payerName || 'Co-traveller'} joined group booking #${refCode} and paid ₹${creditedAmount.toLocaleString('en-IN')} (Total paid: ₹${booking.paidAmount.toLocaleString('en-IN')} / ₹${booking.totalAmount.toLocaleString('en-IN')}).`;
+        const timelineTitle = isBalancePay
+          ? `Balance payment received on Booking #${refCode}`
+          : `${payerName || 'Co-traveller'} joined Booking #${refCode}`;
         await Enquiry.findByIdAndUpdate(booking.enquiry, {
           conversionValue: booking.totalAmount,
           $push: {
             notes: {
-              text: `${payerName || 'Co-traveller'} joined group booking #${refCode} and paid ₹${creditedAmount.toLocaleString('en-IN')} (Total paid: ₹${booking.paidAmount.toLocaleString('en-IN')} / ₹${booking.totalAmount.toLocaleString('en-IN')}).`,
+              text: noteText,
               date: new Date(),
             },
             timeline: {
               type: 'system',
-              title: `${payerName || 'Co-traveller'} joined Booking #${refCode}`,
-              description: `Paid ₹${creditedAmount.toLocaleString('en-IN')} via Razorpay. Total paid: ₹${booking.paidAmount.toLocaleString('en-IN')} of ₹${booking.totalAmount.toLocaleString('en-IN')}.`,
+              title: timelineTitle,
+              description: `Paid ₹${creditedAmount.toLocaleString('en-IN')} via Razorpay${payerName ? ` (${payerName})` : ''}. Total paid: ₹${booking.paidAmount.toLocaleString('en-IN')} of ₹${booking.totalAmount.toLocaleString('en-IN')}.`,
               date: new Date(),
               meta: {
                 bookingId: booking._id,
