@@ -441,11 +441,14 @@ export const recalculateOperation = asyncHandler(async (req: Request, res: Respo
   const visaMilestonesTotal = customerPayments.filter(isVisaPayment).reduce((s, p) => s + (p.amount || 0), 0);
 
   // Calculate component selling prices based on line items, customPricing overrides, package rates, or payment installments
+  const isBundleUnit = priceUnit === 'group' || priceUnit === 'family';
+  const compMultiplier = isBundleUnit ? 1 : unitMultiplier;
+
   const transportSelling = transports.reduce((s, t) => s + (t.sellingPrice || 0), 0);
   const baseFlight = transportSelling > 0
     ? transportSelling
     : ((operation as any).customPricing?.flightPrice !== undefined
-        ? ((operation as any).customPricing.flightPrice || 0) * (priceUnit === 'group' ? 1 : unitMultiplier)
+        ? Math.round(((operation as any).customPricing.flightPrice || 0) * compMultiplier)
         : ((pkg?.flightPrice || 0) * unitMultiplier));
   const computedFlight = Math.max(baseFlight, flightMilestonesTotal);
 
@@ -453,7 +456,7 @@ export const recalculateOperation = asyncHandler(async (req: Request, res: Respo
   const baseHotel = hotelSelling > 0
     ? hotelSelling
     : ((operation as any).customPricing?.hotelPrice !== undefined
-        ? ((operation as any).customPricing.hotelPrice || 0) * (priceUnit === 'group' ? 1 : unitMultiplier)
+        ? Math.round(((operation as any).customPricing.hotelPrice || 0) * compMultiplier)
         : ((pkg?.hotelPrice || 0) * unitMultiplier));
   let computedHotel = Math.max(baseHotel, hotelMilestonesTotal);
 
@@ -462,12 +465,12 @@ export const recalculateOperation = asyncHandler(async (req: Request, res: Respo
   let baseLand = actSelling > 0
     ? actSelling
     : ((operation as any).customPricing?.landPrice !== undefined
-        ? ((operation as any).customPricing.landPrice || 0) * (priceUnit === 'group' ? 1 : unitMultiplier)
+        ? Math.round(((operation as any).customPricing.landPrice || 0) * compMultiplier)
         : (rawLand > 0 ? rawLand * unitMultiplier : 0));
   let computedLand = Math.max(baseLand, landMilestonesTotal);
 
   const baseVisa = (operation as any).customPricing?.visaPrice !== undefined
-    ? ((operation as any).customPricing.visaPrice || 0) * (priceUnit === 'group' ? 1 : unitMultiplier)
+    ? Math.round(((operation as any).customPricing.visaPrice || 0) * compMultiplier)
     : ((pkg?.visaPrice || 0) * unitMultiplier);
   const computedVisa = Math.max(baseVisa, visaMilestonesTotal);
 
@@ -644,15 +647,34 @@ export const syncOperationPricing = asyncHandler(async (req: Request, res: Respo
     (operation as any).priceUnit = priceUnit;
   }
 
-  // Handle single component update if passed
+  // Handle single component update if passed (Admin UI sends the total component charge across all pax)
   if (component && price !== undefined) {
     (operation as any).customPricing = (operation as any).customPricing || {};
     const numPrice = Number(price);
-    if (component === 'hotel') (operation as any).customPricing.hotelPrice = numPrice;
-    else if (component === 'flight') (operation as any).customPricing.flightPrice = numPrice;
-    else if (component === 'land') (operation as any).customPricing.landPrice = numPrice;
-    else if (component === 'visa') (operation as any).customPricing.visaPrice = numPrice;
+
+    const linkedPkg: any = operation.package ? await Package.findById(operation.package).select('priceUnit').lean() : null;
+    const effectiveUnit = String(priceUnit || (operation as any).priceUnit || linkedPkg?.priceUnit || 'person').toLowerCase();
+    const effectiveAdults = adults !== undefined
+      ? Math.max(1, Number(adults))
+      : (operation.customers?.reduce((s: number, c: any) => s + (c.adults || c.pax || 1), 0) || (operation as any).customer?.adults || (operation as any).customer?.pax || 1);
+    const effectiveChildren = children !== undefined
+      ? Math.max(0, Number(children))
+      : (operation.customers?.reduce((s: number, c: any) => s + (c.children || 0), 0) || (operation as any).customer?.children || 0);
+    const effectivePax = Math.max(1, effectiveAdults + effectiveChildren);
+    const effectiveMultiplier =
+      effectiveUnit === 'group' || effectiveUnit === 'family'
+        ? 1
+        : effectiveUnit === 'couple'
+        ? Math.max(1, Math.ceil(effectivePax / 2))
+        : effectivePax;
+    const perUnitPrice = effectiveMultiplier > 1 ? numPrice / effectiveMultiplier : numPrice;
+
+    if (component === 'hotel') (operation as any).customPricing.hotelPrice = perUnitPrice;
+    else if (component === 'flight') (operation as any).customPricing.flightPrice = perUnitPrice;
+    else if (component === 'land') (operation as any).customPricing.landPrice = perUnitPrice;
+    else if (component === 'visa') (operation as any).customPricing.visaPrice = perUnitPrice;
     else if (component === 'insurance') (operation as any).customPricing.insurancePrice = numPrice;
+    operation.markModified('customPricing');
   }
 
   // Handle full customPricing object if passed
