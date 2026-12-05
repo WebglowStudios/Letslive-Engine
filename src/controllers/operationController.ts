@@ -62,13 +62,78 @@ export const getOperations = asyncHandler(async (req: Request, res: Response) =>
     filter.salesperson = req.user!._id;
   }
 
+  // IST-aware day boundaries so both UTC-midnight and IST-midnight stored travel dates match accurately
+  const IST_OFFSET_MS = 330 * 60 * 1000;
+  const DAY_MS = 24 * 60 * 60 * 1000;
+  const nowIst = new Date(Date.now() + IST_OFFSET_MS);
+  const todayIso = nowIst.toISOString().slice(0, 10);
+  const todayIstMidnightUtc = new Date(new Date(`${todayIso}T00:00:00.000Z`).getTime() - IST_OFFSET_MS);
+
+  const windowParam = (req.query.window as string) || '';
+  const upcomingFlag = req.query.upcoming === 'true';
+  const startFromParam = (req.query.startFrom as string) || '';
+  const startToParam = (req.query.startTo as string) || '';
+  const sortByParam = (req.query.sortBy as string) || 'created-desc';
+
+  const travelStartRange: Record<string, Date> = {};
+  if (windowParam === '7' || windowParam === '15' || windowParam === '30') {
+    const windowDays = parseInt(windowParam, 10);
+    travelStartRange.$gte = todayIstMidnightUtc;
+    travelStartRange.$lte = new Date(todayIstMidnightUtc.getTime() + (windowDays + 1) * DAY_MS - 1);
+    if (!req.query.status && req.query.incentiveStatus !== 'pending') {
+      filter.status = { $nin: ['cancelled', 'completed'] };
+    }
+  } else if (windowParam === 'upcoming' || upcomingFlag) {
+    travelStartRange.$gte = todayIstMidnightUtc;
+    if (!req.query.status && req.query.incentiveStatus !== 'pending') {
+      filter.status = { $nin: ['cancelled', 'completed'] };
+    }
+  }
+
+  if (startFromParam) {
+    const parsedFrom = new Date(`${startFromParam}T00:00:00.000Z`);
+    if (!isNaN(parsedFrom.getTime())) {
+      travelStartRange.$gte = new Date(parsedFrom.getTime() - IST_OFFSET_MS);
+    }
+  }
+  if (startToParam) {
+    const parsedTo = new Date(`${startToParam}T00:00:00.000Z`);
+    if (!isNaN(parsedTo.getTime())) {
+      travelStartRange.$lte = new Date(parsedTo.getTime() - IST_OFFSET_MS + DAY_MS - 1);
+    }
+  }
+
+  if (Object.keys(travelStartRange).length > 0) {
+    filter['travelDates.start'] = travelStartRange;
+  } else if (sortByParam === 'travel-asc') {
+    filter['travelDates.start'] = { $ne: null };
+  }
+
   if (req.query.hasPendingPayment === 'true') {
     const pendingCPs = await CustomerPayment.find({ status: { $in: ['partial', 'upcoming', 'overdue'] } }).select('operation');
     const opIds = pendingCPs.map(cp => cp.operation);
     filter._id = { $in: opIds };
   }
 
-  const [operations, total] = await Promise.all([
+  const sortOrder: Record<string, 1 | -1> =
+    sortByParam === 'travel-asc'
+      ? { 'travelDates.start': 1, createdAt: -1 }
+      : sortByParam === 'travel-desc'
+      ? { 'travelDates.start': -1, createdAt: -1 }
+      : { createdAt: -1 };
+
+  const alertScope: Record<string, unknown> = {
+    status: { $nin: ['completed', 'cancelled'] },
+  };
+  if (filter.assignedTo) alertScope.assignedTo = filter.assignedTo;
+  if (filter.salesperson) alertScope.salesperson = filter.salesperson;
+
+  const endOf48Hours = new Date(todayIstMidnightUtc.getTime() + 3 * DAY_MS - 1);
+  const endOf7Days = new Date(todayIstMidnightUtc.getTime() + 8 * DAY_MS - 1);
+  const endOf15Days = new Date(todayIstMidnightUtc.getTime() + 16 * DAY_MS - 1);
+  const endOf30Days = new Date(todayIstMidnightUtc.getTime() + 31 * DAY_MS - 1);
+
+  const [operations, total, next2DaysCount, next7DaysCount, next15DaysCount, next30DaysCount, allUpcomingCount] = await Promise.all([
     Operation.find(filter)
       .populate({
         path: 'bookings',
@@ -82,10 +147,15 @@ export const getOperations = asyncHandler(async (req: Request, res: Response) =>
       })
       .populate('assignedTo', 'firstName lastName')
       .populate('salesperson', 'firstName lastName')
-      .sort({ createdAt: -1 })
+      .sort(sortOrder)
       .skip(skip)
       .limit(limit),
     Operation.countDocuments(filter),
+    Operation.countDocuments({ ...alertScope, 'travelDates.start': { $gte: todayIstMidnightUtc, $lte: endOf48Hours } }),
+    Operation.countDocuments({ ...alertScope, 'travelDates.start': { $gte: todayIstMidnightUtc, $lte: endOf7Days } }),
+    Operation.countDocuments({ ...alertScope, 'travelDates.start': { $gte: todayIstMidnightUtc, $lte: endOf15Days } }),
+    Operation.countDocuments({ ...alertScope, 'travelDates.start': { $gte: todayIstMidnightUtc, $lte: endOf30Days } }),
+    Operation.countDocuments({ ...alertScope, 'travelDates.start': { $gte: todayIstMidnightUtc } }),
   ]);
 
   // Attach live payment totals from actual CustomerPayments (not stale stored fields)
@@ -146,7 +216,21 @@ export const getOperations = asyncHandler(async (req: Request, res: Response) =>
     };
   }));
 
-  res.status(200).json({ status: 'success', results: opsWithLiveData.length, total, page, pages: Math.ceil(total / limit), data: opsWithLiveData });
+  res.status(200).json({
+    status: 'success',
+    results: opsWithLiveData.length,
+    total,
+    page,
+    pages: Math.ceil(total / limit),
+    alertCounts: {
+      next2Days: next2DaysCount,
+      next7Days: next7DaysCount,
+      next15Days: next15DaysCount,
+      next30Days: next30DaysCount,
+      allUpcoming: allUpcomingCount,
+    },
+    data: opsWithLiveData,
+  });
 });
 
 export const getOperationById = asyncHandler(async (req: Request, res: Response) => {
