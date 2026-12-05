@@ -87,6 +87,7 @@ export interface IActivity {
 export interface IFlight {
   type?: 'flight' | 'train'; // optional; existing records without this field default to 'flight'
   day: number;
+  date?: string;
   airline: string;       // airline name for flights, railway name for trains
   flightNumber: string;  // flight number for flights, train number for trains
   from: string;
@@ -357,6 +358,7 @@ const packageSchema = new Schema<IPackage>(
       {
         type: { type: String, enum: ['flight', 'train'], default: 'flight' }, // new field; existing records without it are treated as 'flight'
         day: { type: Number },
+        date: { type: String },
         airline: { type: String },
         flightNumber: { type: String },
         from: { type: String },

@@ -1010,7 +1010,7 @@ export const importFromItinerary = asyncHandler(async (req: Request, res: Respon
         legs: [{
           from:          flight.from || '',
           to:            flight.to || '',
-          date:          computeDate(flight.day),
+          date:          flight.date || computeDate(flight.day),
           tripDay:       flight.day ? `Day ${flight.day}` : '',
           vehicleType:   isTrain ? 'Train' : 'Flight',
           airline:       carrierName,
