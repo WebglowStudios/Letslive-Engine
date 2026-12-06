@@ -1522,25 +1522,45 @@ export const updateCustomerPayment = asyncHandler(async (req: Request, res: Resp
   const payment = await CustomerPayment.findById(req.params.paymentId);
   if (!payment) throw new AppError('Payment not found', 404);
 
-  const { financeDetails, paidAmount, ...rest } = req.body;
+  const { financeDetails, paidAmount, transactionId, paymentMode, status, paidDate, financeStatus, ...rest } = req.body;
 
-  // Apply direct updates (milestone, amount, dueDate, paymentMode, transactionId, paymentLink, etc.)
+  // Protect verified online Razorpay payments from being overwritten back to 0/upcoming
+  // when a stale admin browser tab clicks "Generate Link" or "Save".
+  const hasVerifiedOnlinePayment =
+    payment.paymentMode === 'razorpay' &&
+    Boolean(payment.transactionId) &&
+    (payment.paidAmount || 0) > 0;
+  const isStaleZeroOverwrite =
+    hasVerifiedOnlinePayment &&
+    !financeDetails &&
+    (paidAmount === undefined || Number(paidAmount) === 0) &&
+    (!transactionId || String(transactionId).trim() === '');
+
+  // Apply non-destructive metadata updates (milestone, amount, dueDate, paymentLink, etc.)
   Object.assign(payment, rest);
 
-  // Only route through finance approval if explicitly requested (e.g., from a finance form)
-  if (financeDetails && financeDetails.mode) {
-    payment.financeStatus = 'pending_approval';
-    payment.requestedBy = req.user!._id;
-    payment.financeDetails = {
-      paidAmount: paidAmount || financeDetails.paidAmount,
-      mode: financeDetails.mode,
-      transactionId: financeDetails.transactionId,
-      remarks: financeDetails.remarks,
-      requestedBy: req.user!._id,
-    };
-    // Don't update the actual paidAmount or status until approved by finance
-  } else if (paidAmount !== undefined) {
-    payment.paidAmount = paidAmount;
+  if (!isStaleZeroOverwrite) {
+    if (transactionId !== undefined) payment.transactionId = transactionId;
+    if (paymentMode !== undefined) payment.paymentMode = paymentMode;
+    if (paidDate !== undefined) payment.paidDate = paidDate;
+    if (status !== undefined) payment.status = status;
+    if (financeStatus !== undefined && !financeDetails) payment.financeStatus = financeStatus;
+
+    // Only route through finance approval if explicitly requested (e.g., from a finance form)
+    if (financeDetails && financeDetails.mode) {
+      payment.financeStatus = 'pending_approval';
+      payment.requestedBy = req.user!._id;
+      payment.financeDetails = {
+        paidAmount: paidAmount || financeDetails.paidAmount,
+        mode: financeDetails.mode,
+        transactionId: financeDetails.transactionId,
+        remarks: financeDetails.remarks,
+        requestedBy: req.user!._id,
+      };
+      // Don't update the actual paidAmount or status until approved by finance
+    } else if (paidAmount !== undefined) {
+      payment.paidAmount = paidAmount;
+    }
   }
 
   await payment.save(); // pre('save') hook recalculates status
