@@ -514,15 +514,20 @@ export const recalculateOperation = asyncHandler(async (req: Request, res: Respo
   }
 
   // Detect payment milestone installments by category
-  const isFlightPayment = (p: any) => p.category === 'flight' || ((!p.category || p.category === 'all') && (p.milestone || '').toLowerCase().includes('flight'));
+  const isFlightPayment = (p: any) => p.category === 'flight' || ((!p.category || p.category === 'all') && ((p.milestone || '').toLowerCase().includes('flight') || (p.milestone || '').toLowerCase().includes('train')));
   const isHotelPayment = (p: any) => p.category === 'hotel' || ((!p.category || p.category === 'all') && (p.milestone || '').toLowerCase().includes('hotel'));
   const isLandPayment = (p: any) => p.category === 'land' || ((!p.category || p.category === 'all') && (p.milestone || '').toLowerCase().includes('land'));
   const isVisaPayment = (p: any) => p.category === 'visa' || ((!p.category || p.category === 'all') && (p.milestone || '').toLowerCase().includes('visa'));
+  const isInsurancePayment = (p: any) => p.category === 'insurance' || ((!p.category || p.category === 'all') && (p.milestone || '').toLowerCase().includes('insurance'));
+  const isMiscPayment = (p: any) => p.category === 'misc' || ((!p.category || p.category === 'all') && (p.milestone || '').toLowerCase().includes('misc'));
 
   const flightMilestonesTotal = customerPayments.filter(isFlightPayment).reduce((s, p) => s + (p.amount || 0), 0);
   const hotelMilestonesTotal = customerPayments.filter(isHotelPayment).reduce((s, p) => s + (p.amount || 0), 0);
   const landMilestonesTotal = customerPayments.filter(isLandPayment).reduce((s, p) => s + (p.amount || 0), 0);
   const visaMilestonesTotal = customerPayments.filter(isVisaPayment).reduce((s, p) => s + (p.amount || 0), 0);
+  const generalMilestonesTotal = customerPayments
+    .filter(p => !isFlightPayment(p) && !isHotelPayment(p) && !isLandPayment(p) && !isVisaPayment(p) && !isInsurancePayment(p) && !isMiscPayment(p))
+    .reduce((s, p) => s + (p.amount || 0), 0);
 
   // Calculate component selling prices based on line items, customPricing overrides, package rates, or payment installments
   const isBundleUnit = priceUnit === 'group' || priceUnit === 'family';
@@ -599,10 +604,27 @@ export const recalculateOperation = asyncHandler(async (req: Request, res: Respo
   const miscChargesSum = ((operation as any).miscCharges || []).reduce((s: number, c: any) => s + (c.amount || 0), 0);
   const computedMisc = operation.miscTotal || miscChargesSum;
 
+  const cpObj = (operation as any).customPricing || {};
+  const hasExplicitComponentRatesOrItems =
+    transportSelling > 0 ||
+    hotelSelling > 0 ||
+    actSelling > 0 ||
+    cpObj.flightPrice !== undefined ||
+    cpObj.hotelPrice !== undefined ||
+    cpObj.landPrice !== undefined;
+
   let computedPackageRemaining = 0;
   if (computedHotel === 0 && computedLand === 0 && effectivePkgPrice) {
     const rawRem = Math.max(0, effectivePkgPrice - (pkg?.flightPrice || 0) - (pkg?.visaPrice || 0));
     computedPackageRemaining = rawRem * unitMultiplier;
+  } else if (!hasExplicitComponentRatesOrItems && pkgTotalAvailable > 0) {
+    // Keep bundle package total intact even when installments are split across categorized ('flight'/'land')
+    // and general ('all') payment cards so saving unrelated sections never drops package value or deletes balances.
+    const categorizedSum = computedFlight + computedHotel + computedLand + computedVisa;
+    computedPackageRemaining = Math.max(0, pkgTotalAvailable - categorizedSum);
+  } else if (generalMilestonesTotal > 0 && computedHotel === 0 && computedLand > 0 && effectivePkgPrice) {
+    const remainingCap = Math.max(0, pkgTotalAvailable - (computedFlight + computedHotel + computedLand + computedVisa));
+    computedPackageRemaining = Math.min(generalMilestonesTotal, remainingCap);
   }
 
   const formulaSelling = computedFlight + computedHotel + computedLand + computedVisa + computedInsurance + computedMisc + computedPackageRemaining;
@@ -644,6 +666,8 @@ export const recalculateOperation = asyncHandler(async (req: Request, res: Respo
             toReduce -= cp.amount;
             totalCustomerBilled -= cp.amount;
             await CustomerPayment.findByIdAndDelete(cp._id);
+            const idxToRemove = customerPayments.findIndex(item => String(item._id) === String(cp._id));
+            if (idxToRemove !== -1) customerPayments.splice(idxToRemove, 1);
           } else {
             cp.amount -= toReduce;
             totalCustomerBilled -= toReduce;
@@ -1327,11 +1351,12 @@ export const splitCustomerPayment = asyncHandler(async (req: Request, res: Respo
   }
   await primaryPayment.save();
 
-  // Create new split payment — record splitFrom so deletion can restore the parent
+  // Create new split payment — inherit parent's category and record splitFrom
   const newPayment = await CustomerPayment.create({
     operation: operationId,
     booking: primaryPayment.booking,
     milestone: milestone || `Split from ${primaryPayment.milestone}`,
+    category: (primaryPayment as any).category || 'all',
     amount,
     paidAmount: 0,
     dueDate: primaryPayment.dueDate,
