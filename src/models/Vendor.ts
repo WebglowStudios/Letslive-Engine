@@ -2,7 +2,7 @@ import mongoose, { Schema, Document, Model } from 'mongoose';
 
 export interface IVendor extends Document {
   name: string;
-  type: 'flight' | 'hotel' | 'vehicle' | 'activity' | 'mixed';
+  type: 'flight' | 'train' | 'hotel' | 'vehicle' | 'activity' | 'mixed';
   contactPerson: string;
   phone: string;
   email: string;
@@ -18,7 +18,7 @@ export interface IVendor extends Document {
 const vendorSchema = new Schema<IVendor>(
   {
     name: { type: String, required: true, trim: true },
-    type: { type: String, enum: ['flight', 'hotel', 'vehicle', 'activity', 'mixed'], default: 'mixed' },
+    type: { type: String, enum: ['flight', 'train', 'hotel', 'vehicle', 'activity', 'mixed'], default: 'mixed' },
     contactPerson: { type: String, default: '' },
     phone: { type: String, default: '' },
     email: { type: String, default: '' },

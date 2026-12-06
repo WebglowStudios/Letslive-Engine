@@ -3,7 +3,7 @@ import mongoose, { Schema, Document, Model } from 'mongoose';
 export interface IVendorPayment extends Document {
   operation: mongoose.Types.ObjectId;
   vendor: string;
-  serviceType: 'flight' | 'hotel' | 'vehicle' | 'activity' | 'other';
+  serviceType: 'flight' | 'train' | 'hotel' | 'vehicle' | 'activity' | 'other';
   serviceRef?: mongoose.Types.ObjectId;
   description: string;
   amount: number;
@@ -25,7 +25,7 @@ const vendorPaymentSchema = new Schema<IVendorPayment>(
     vendor: { type: String, default: '' },
     serviceType: {
       type: String,
-      enum: ['flight', 'hotel', 'vehicle', 'activity', 'other'],
+      enum: ['flight', 'train', 'hotel', 'vehicle', 'activity', 'other'],
       default: 'other',
     },
     serviceRef: { type: Schema.Types.ObjectId },
