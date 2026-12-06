@@ -210,55 +210,91 @@ export async function razorpayWebhook(req: Request, res: Response): Promise<void
         return;
       }
       
-      // Idempotency check for CustomerPayment
-      if (cp.status === 'paid') {
-        console.log(`[WEBHOOK] CustomerPayment ${customerPaymentId} already paid — skipping (idempotent)`);
+      // Idempotency check for CustomerPayment (handles both paid AND partial installments + concurrent /verify)
+      const targetBookingId = bookingId || cp.booking;
+      if (cp.status === 'paid' || cp.transactionId === razorpayPaymentId) {
+        console.log(`[WEBHOOK] CustomerPayment ${customerPaymentId} already processed (${cp.transactionId}) — skipping (idempotent)`);
         res.status(200).json({ status: 'ok', message: 'Already processed' });
         return;
       }
 
-      // Prevent MDR / convenience fee from overcrediting CustomerPayment
-      const remainingDue = cp.amount - (cp.paidAmount || 0);
-      const creditedAmount = remainingDue > 0 && amountINR > remainingDue ? remainingDue : amountINR;
-
-      // Mark CP as paid — Razorpay payment is auto-verified, no finance approval needed
-      cp.status = 'paid';
-      cp.transactionId = razorpayPaymentId;
-      cp.paymentMode = 'razorpay';
-      cp.paidAmount = (cp.paidAmount || 0) + creditedAmount;
-      cp.paidDate = new Date();
-      cp.financeStatus = 'approved'; // Online payment — auto-approved, skip finance queue
-      // We don't save cp yet, we update Booking first to keep sync
-
-      const targetBookingId = bookingId || cp.booking;
       if (targetBookingId) {
-        const booking = await Booking.findById(targetBookingId);
-        if (booking) {
-          const alreadyRecorded = booking.paymentHistory.some(
-            (p) => p.transactionId === razorpayPaymentId
-          );
-          if (!alreadyRecorded) {
-            booking.paymentHistory.push({
-              amount: creditedAmount,
-              method: 'razorpay',
-              transactionId: razorpayPaymentId,
-              date: new Date(),
-              status: 'success',
-            });
-            booking.paidAmount = (booking.paidAmount || 0) + creditedAmount;
-            
-            if (booking.paidAmount >= booking.totalAmount) {
-              booking.paymentStatus = 'paid';
-            } else {
-              booking.paymentStatus = 'partial';
-            }
-            await booking.save();
-          }
+        const alreadyInBooking = await Booking.exists({
+          _id: targetBookingId,
+          'paymentHistory.transactionId': razorpayPaymentId,
+        });
+        if (alreadyInBooking) {
+          console.log(`[WEBHOOK] Payment ${razorpayPaymentId} already recorded on booking ${targetBookingId} — skipping (idempotent)`);
+          res.status(200).json({ status: 'ok', message: 'Already processed' });
+          return;
         }
       }
 
-      await cp.save();
-      console.log(`[WEBHOOK] CustomerPayment ${customerPaymentId} marked as paid`);
+      // Prevent MDR / duplicate payments from ever pushing paidAmount above cp.amount
+      const remainingDue = Math.max(0, (cp.amount || 0) - (cp.paidAmount || 0));
+      if (remainingDue <= 0) {
+        console.log(`[WEBHOOK] CustomerPayment ${customerPaymentId} has no remaining balance due — skipping`);
+        res.status(200).json({ status: 'ok', message: 'Already settled' });
+        return;
+      }
+      const creditedAmount = Math.min(amountINR, remainingDue);
+
+      // Atomically claim transactionId so concurrent webhook + verify calls cannot double-credit
+      const claimedCp = await CustomerPayment.findOneAndUpdate(
+        {
+          _id: cp._id,
+          transactionId: { $ne: razorpayPaymentId },
+          status: { $ne: 'paid' },
+        },
+        {
+          $inc: { paidAmount: creditedAmount },
+          $set: {
+            transactionId: razorpayPaymentId,
+            paymentMode: 'razorpay',
+            paidDate: new Date(),
+            financeStatus: 'approved',
+          },
+        },
+        { new: true }
+      );
+
+      if (!claimedCp) {
+        console.log(`[WEBHOOK] CustomerPayment ${customerPaymentId} claimed concurrently — skipping (idempotent)`);
+        res.status(200).json({ status: 'ok', message: 'Already processed' });
+        return;
+      }
+
+      claimedCp.status = claimedCp.paidAmount >= claimedCp.amount ? 'paid' : 'partial';
+      await claimedCp.save();
+
+      if (targetBookingId) {
+        const updatedBooking = await Booking.findOneAndUpdate(
+          {
+            _id: targetBookingId,
+            'paymentHistory.transactionId': { $ne: razorpayPaymentId },
+          },
+          {
+            $inc: { paidAmount: creditedAmount },
+            $push: {
+              paymentHistory: {
+                amount: creditedAmount,
+                method: 'razorpay',
+                transactionId: razorpayPaymentId,
+                date: new Date(),
+                status: 'success',
+              },
+            },
+          },
+          { new: true }
+        );
+        if (updatedBooking) {
+          updatedBooking.paymentStatus = updatedBooking.paidAmount >= updatedBooking.totalAmount ? 'paid' : 'partial';
+          if (updatedBooking.bookingStatus === 'pending') updatedBooking.bookingStatus = 'confirmed';
+          await updatedBooking.save();
+        }
+      }
+
+      console.log(`[WEBHOOK] CustomerPayment ${customerPaymentId} credited ₹${creditedAmount}`);
       res.status(200).json({ status: 'ok' });
       return;
     }

@@ -430,7 +430,7 @@ export async function applySuccessfulBookingPayment(params: {
     console.warn(`[OVERPAYMENT ALERT] ${warnMsg}`);
   }
 
-  booking.paymentHistory.push({
+  const paymentEntry = {
     amount: creditedAmount,
     method: 'razorpay',
     transactionId: razorpayPaymentId,
@@ -438,24 +438,51 @@ export async function applySuccessfulBookingPayment(params: {
     status: 'success',
     payerName: payerName || undefined,
     payerEmail: payerEmail || undefined,
-  });
+  };
 
-  booking.paidAmount = (booking.paidAmount || 0) + creditedAmount;
+  // Atomically claim razorpayPaymentId on the Booking document so concurrent verify + webhook calls cannot double-credit
+  const newPaidAmount = (booking.paidAmount || 0) + creditedAmount;
   const wasConfirmed = booking.bookingStatus === 'confirmed';
+  const nextPaymentStatus = newPaidAmount >= booking.totalAmount ? 'paid' : 'partial';
+  const nextBookingStatus = booking.bookingStatus === 'pending' ? 'confirmed' : booking.bookingStatus;
 
-  if (booking.paidAmount >= booking.totalAmount) {
-    booking.paymentStatus = 'paid';
-    if (booking.bookingStatus === 'pending') {
-      booking.bookingStatus = 'confirmed';
-    }
-  } else {
-    booking.paymentStatus = 'partial';
-    if (booking.bookingStatus === 'pending') {
-      booking.bookingStatus = 'confirmed';
-    }
+  const atomicUpdated = await Booking.findOneAndUpdate(
+    {
+      _id: booking._id,
+      'paymentHistory.transactionId': { $ne: razorpayPaymentId },
+    },
+    {
+      $push: { paymentHistory: paymentEntry },
+      $inc: { paidAmount: creditedAmount },
+      $set: {
+        paymentStatus: nextPaymentStatus,
+        bookingStatus: nextBookingStatus,
+        totalAmount: booking.totalAmount,
+        travellersDetails: booking.travellersDetails,
+        travellers: booking.travellers,
+        pendingJoiners: booking.pendingJoiners,
+        specialRequests: booking.specialRequests,
+      },
+    },
+    { new: true }
+  );
+
+  if (!atomicUpdated) {
+    return {
+      alreadyProcessed: true,
+      creditedAmount: 0,
+      booking,
+      appliedJoiner: null,
+      justConfirmed: false,
+      payerName: '',
+      payerEmail: '',
+    };
   }
 
-  await booking.save();
+  booking.paymentHistory = atomicUpdated.paymentHistory;
+  booking.paidAmount = atomicUpdated.paidAmount;
+  booking.paymentStatus = atomicUpdated.paymentStatus;
+  booking.bookingStatus = atomicUpdated.bookingStatus;
 
   const justConfirmed = !wasConfirmed && booking.bookingStatus === 'confirmed';
 

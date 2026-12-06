@@ -121,8 +121,8 @@ export const verifyInstallmentPayment = asyncHandler(async (req: Request, res: R
   if (!payment) throw new AppError('Payment not found', 404);
 
   // Avoid duplicate verification
-  if (payment.transactionId === razorpay_payment_id) {
-    res.status(200).json({ status: 'success', message: 'Payment already verified' });
+  if (payment.transactionId === razorpay_payment_id || payment.status === 'paid') {
+    res.status(200).json({ status: 'success', message: 'Payment already verified', data: payment });
     return;
   }
 
@@ -142,52 +142,71 @@ export const verifyInstallmentPayment = asyncHandler(async (req: Request, res: R
   }
 
   const chargedINR = Math.round((rzpPayment.amount as number) / 100);
-  const remainingDue = payment.amount - (payment.paidAmount || 0);
-
-  // If baseAmountINR is available, use it. Otherwise cap chargedINR at remainingDue so MDR is never added as surplus.
-  const amountINR = baseAmountINR ?? (remainingDue > 0 && chargedINR > remainingDue ? remainingDue : chargedINR);
-
-  // 3. Update CustomerPayment
-  payment.paidAmount = (payment.paidAmount || 0) + amountINR;
-  payment.paidDate = new Date();
-  payment.paymentMode = 'razorpay';
-  payment.transactionId = razorpay_payment_id;
-  payment.financeStatus = 'approved'; // Auto approved since it's online
-  
-  if (payment.paidAmount >= payment.amount) {
-    payment.status = 'paid';
-  } else {
-    payment.status = 'partial';
+  const remainingDue = Math.max(0, (payment.amount || 0) - (payment.paidAmount || 0));
+  if (remainingDue <= 0) {
+    res.status(200).json({ status: 'success', message: 'Installment already fully paid', data: payment });
+    return;
   }
 
-  await payment.save();
+  // Cap credited amount to remainingDue so concurrent/overage payments never push paidAmount above amount
+  const rawINR = baseAmountINR ?? chargedINR;
+  const amountINR = Math.min(rawINR, remainingDue);
 
-  // 4. Update Booking if linked
-  if (payment.booking) {
-    const booking = await Booking.findById(payment.booking);
-    if (booking) {
-      // Check idempotency for booking
-      const alreadyRecorded = booking.paymentHistory.some(p => p.transactionId === razorpay_payment_id);
-      if (!alreadyRecorded) {
-        booking.paymentHistory.push({
-          amount: amountINR,
-          method: 'razorpay',
-          transactionId: razorpay_payment_id,
-          date: new Date(),
-          status: 'success',
-        });
-        booking.paidAmount = (booking.paidAmount || 0) + amountINR;
-        if (booking.paidAmount >= booking.totalAmount) {
-          booking.paymentStatus = 'paid';
-          if (booking.bookingStatus === 'pending') booking.bookingStatus = 'confirmed';
-        } else {
-          booking.paymentStatus = 'partial';
-          if (booking.bookingStatus === 'pending') booking.bookingStatus = 'confirmed';
-        }
-        await booking.save();
-      }
+  // 3. Atomically claim this transactionId on CustomerPayment to prevent webhook + verify double-credit
+  const claimedPayment = await CustomerPayment.findOneAndUpdate(
+    {
+      _id: payment._id,
+      transactionId: { $ne: razorpay_payment_id },
+      status: { $ne: 'paid' },
+    },
+    {
+      $inc: { paidAmount: amountINR },
+      $set: {
+        paidDate: new Date(),
+        paymentMode: 'razorpay',
+        transactionId: razorpay_payment_id,
+        financeStatus: 'approved',
+      },
+    },
+    { new: true }
+  );
+
+  if (!claimedPayment) {
+    const latest = await CustomerPayment.findById(paymentId);
+    res.status(200).json({ status: 'success', message: 'Payment already verified', data: latest });
+    return;
+  }
+
+  claimedPayment.status = claimedPayment.paidAmount >= claimedPayment.amount ? 'paid' : 'partial';
+  await claimedPayment.save();
+
+  // 4. Update Booking atomically if linked
+  if (claimedPayment.booking) {
+    const updatedBooking = await Booking.findOneAndUpdate(
+      {
+        _id: claimedPayment.booking,
+        'paymentHistory.transactionId': { $ne: razorpay_payment_id },
+      },
+      {
+        $inc: { paidAmount: amountINR },
+        $push: {
+          paymentHistory: {
+            amount: amountINR,
+            method: 'razorpay',
+            transactionId: razorpay_payment_id,
+            date: new Date(),
+            status: 'success',
+          },
+        },
+      },
+      { new: true }
+    );
+    if (updatedBooking) {
+      updatedBooking.paymentStatus = updatedBooking.paidAmount >= updatedBooking.totalAmount ? 'paid' : 'partial';
+      if (updatedBooking.bookingStatus === 'pending') updatedBooking.bookingStatus = 'confirmed';
+      await updatedBooking.save();
     }
   }
 
-  res.status(200).json({ status: 'success', data: payment });
+  res.status(200).json({ status: 'success', data: claimedPayment });
 });

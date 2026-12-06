@@ -76,11 +76,19 @@ export const processApproval = asyncHandler(async (req: Request, res: Response) 
       // Clear finance details payload after successful approval
       booking.financeDetails = undefined;
 
-      // Auto-create Operation now that payment has been approved
-      await autoCreateOperationFromBooking(String(booking._id));
-      
-      // Sync this manual payment down to the Operation's installments
-      await syncBookingPaymentToOperation(booking._id, approvedAmount, method, transactionId);
+      // Save approved paidAmount before Operation creation/sync so autoCreateOperationFromBooking
+      // sees the updated totals and never double-creates or double-syncs installments.
+      const existingOp = await Operation.findOne({
+        $or: [{ bookings: booking._id }, { booking: booking._id }],
+      }).select('_id').lean();
+
+      await booking.save();
+
+      if (!existingOp) {
+        await autoCreateOperationFromBooking(String(booking._id));
+      } else {
+        await syncBookingPaymentToOperation(booking._id, approvedAmount, method, transactionId);
+      }
 
       // Convert linked enquiry now that payment is approved
       if (booking.enquiry) {
