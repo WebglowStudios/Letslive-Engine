@@ -23,9 +23,11 @@ function getVendorRegexes(name: string): RegExp[] {
   const escaped = escapeRegex(trimmed);
   const exact = new RegExp('^' + escaped + '$', 'i');
 
-  // Strip common company suffix words to match partial or alias forms
+  // Strip common company suffix words and parenthetical notes like (TBA)/(TBD)
   const cleaned = trimmed
+    .replace(/\s*\([^)]*\)\s*/g, ' ')
     .replace(/\s*(pvt\s*ltd|ltd|india|co\.|travels|holidays|tourism|vacation|dmc\s*north\s*india)\b/gi, '')
+    .replace(/\s+/g, ' ')
     .trim();
 
   if (cleaned.length >= 3 && cleaned.toLowerCase() !== trimmed.toLowerCase()) {
@@ -109,7 +111,7 @@ router.get('/', asyncHandler(async (req: Request, res: Response) => {
       }
       if (Array.isArray(act.transfers)) {
         act.transfers.forEach((tr: any) => {
-          if (matchesVendor(tr.vendorName)) {
+          if ((tr.hasPricing || Number(tr.vendorCost) > 0) && matchesVendor(tr.vendorName)) {
             matchingTransfers.push({ ...tr, operation: act.operation });
           }
         });
@@ -313,7 +315,7 @@ router.get('/:id/assignments', asyncHandler(async (req: Request, res: Response) 
 
     if (Array.isArray(act.transfers)) {
       act.transfers.forEach((tr: any) => {
-        if (matchesVendor(tr.vendorName)) {
+        if ((tr.hasPricing || Number(tr.vendorCost) > 0) && matchesVendor(tr.vendorName)) {
           const cost = Number(tr.vendorCost) || 0;
           const paid = getPaidAmount(tr.paymentStatus, tr.paidAmount, tr.vendorCost);
           const pending = Math.max(0, cost - paid);
