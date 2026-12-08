@@ -41,7 +41,11 @@ export interface IOperation extends Document {
   sellingPrice: number;
   totalVendorCost: number;
   visaCost: number;
+  visaPaymentStatus?: 'pending' | 'partial' | 'paid';
+  visaPaidAmount?: number;
   insuranceCost: number;
+  insurancePaymentStatus?: 'pending' | 'partial' | 'paid';
+  insurancePaidAmount?: number;
   miscCharges: { label: string; amount: number; isVendorCost: boolean }[];
   miscTotal: number;
   grossProfit: number;
@@ -99,7 +103,11 @@ export interface IOperation extends Document {
     sellingPrice: { type: Number, default: 0 },
     totalVendorCost: { type: Number, default: 0 },
     visaCost: { type: Number, default: 0 },
+    visaPaymentStatus: { type: String, enum: ['pending', 'partial', 'paid'], default: 'pending' },
+    visaPaidAmount: { type: Number, default: 0 },
     insuranceCost: { type: Number, default: 0 },
+    insurancePaymentStatus: { type: String, enum: ['pending', 'partial', 'paid'], default: 'pending' },
+    insurancePaidAmount: { type: Number, default: 0 },
     miscCharges: [{
       label: { type: String, default: '' },
       amount: { type: Number, default: 0 },
