@@ -1031,10 +1031,25 @@ export const getBookingVoucherData = asyncHandler(async (req: Request, res: Resp
 
   const mapVoucherLeg = (t: any, leg: any, fallbackLabel: string) => {
     const dayNum = parseDayNumber(leg.tripDay, leg.date);
+    const otherMode = fallbackLabel === 'Flight' ? 'train' : 'flight';
+    const resolvedAirline = leg.airline || t.airline || (
+      t.title &&
+      !t.title.toLowerCase().includes('transfer') &&
+      !t.title.toLowerCase().includes('group') &&
+      !t.title.toLowerCase().includes(otherMode)
+        ? (fallbackLabel === 'Flight' ? t.title.replace(/\s*flight$/i, '').trim() : t.title)
+        : ''
+    ) || fallbackLabel;
     return {
-      airline: leg.airline || t.airline || (t.title && !t.title.toLowerCase().includes('transfer') && !t.title.toLowerCase().includes('group') && !t.title.toLowerCase().includes(fallbackLabel.toLowerCase() === 'flight' ? 'train' : 'flight') ? (fallbackLabel === 'Flight' ? t.title.replace(/\s*flight$/i, '').trim() : t.title) : '') || fallbackLabel,
+      airline: resolvedAirline,
       flightNumber: leg.flightNumber || t.flightNumber || '',
       pnr: leg.pnr || t.pnr || '',
+      vehicleType: leg.vehicleType || '',
+      vehicleNumber: leg.vehicleNumber || '',
+      driverName: leg.driverName || '',
+      driverContact: leg.driverContact || '',
+      duration: leg.duration || '',
+      ticketUrl: leg.ticketUrl || t.ticketUrl || '',
       day: dayNum,
       tripDay: leg.tripDay || (dayNum ? `Day ${dayNum}` : ''),
       date: resolveLegDate(leg.date, dayNum),
@@ -1054,6 +1069,10 @@ export const getBookingVoucherData = asyncHandler(async (req: Request, res: Resp
   let pdfTrains: any[] = transports
     .filter((t: any) => t.type === 'train')
     .flatMap((t: any) => (t.legs || []).map((leg: any) => mapVoucherLeg(t, leg, 'Railway')));
+
+  const pdfBuses: any[] = transports
+    .filter((t: any) => t.type === 'bus')
+    .flatMap((t: any) => (t.legs || []).map((leg: any) => mapVoucherLeg(t, leg, 'Intercity Bus')));
 
   if (pdfFlights.length === 0 && pdfTrains.length === 0) {
     const pkgFlights = pkg?.flights || [];
@@ -1080,7 +1099,7 @@ export const getBookingVoucherData = asyncHandler(async (req: Request, res: Resp
     });
   }
 
-  const pdfTransports = transports.filter((t: any) => t.type !== 'flight' && t.type !== 'train');
+  const pdfTransports = transports.filter((t: any) => t.type !== 'flight' && t.type !== 'train' && t.type !== 'bus');
 
   const leadCustomer = (operation.customer && operation.customer.name && operation.customer.name.trim())
     ? operation.customer
@@ -1126,6 +1145,7 @@ export const getBookingVoucherData = asyncHandler(async (req: Request, res: Resp
     hideTrainInfo: pkg?.hideTrainInfo,
     flights: pdfFlights,
     trains: pdfTrains,
+    buses: pdfBuses,
     accommodations,
     transports: pdfTransports,
     itinerary,

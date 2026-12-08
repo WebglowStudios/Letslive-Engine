@@ -514,7 +514,7 @@ export const recalculateOperation = asyncHandler(async (req: Request, res: Respo
   }
 
   // Detect payment milestone installments by category
-  const isFlightPayment = (p: any) => p.category === 'flight' || ((!p.category || p.category === 'all') && ((p.milestone || '').toLowerCase().includes('flight') || (p.milestone || '').toLowerCase().includes('train')));
+  const isFlightPayment = (p: any) => p.category === 'flight' || ((!p.category || p.category === 'all') && ((p.milestone || '').toLowerCase().includes('flight') || (p.milestone || '').toLowerCase().includes('train') || (p.milestone || '').toLowerCase().includes('bus')));
   const isHotelPayment = (p: any) => p.category === 'hotel' || ((!p.category || p.category === 'all') && (p.milestone || '').toLowerCase().includes('hotel'));
   const isLandPayment = (p: any) => p.category === 'land' || ((!p.category || p.category === 'all') && (p.milestone || '').toLowerCase().includes('land'));
   const isVisaPayment = (p: any) => p.category === 'visa' || ((!p.category || p.category === 'all') && (p.milestone || '').toLowerCase().includes('visa'));
@@ -974,6 +974,7 @@ export const importFromItinerary = asyncHandler(async (req: Request, res: Respon
   const mapTransferType = (type?: string): string => {
     if (!type) return 'road';
     const t = type.toLowerCase();
+    if (t.includes('intercity') || t.includes('sleeper bus') || t.includes('overnight bus') || t.includes('cabin bus') || t.includes('vip bus')) return 'bus';
     if (t.includes('bus') || t.includes('coach')) return 'road';
     if (t.includes('ferry') || t.includes('boat')) return 'ferry';
     if (t.includes('cruise')) return 'cruise';
@@ -982,7 +983,7 @@ export const importFromItinerary = asyncHandler(async (req: Request, res: Respon
     return 'road';
   };
 
-  // ── TRANSPORTS: ONLY FLIGHTS & TRAINS ──
+  // ── TRANSPORTS: FLIGHTS, TRAINS & INTERCITY BUSES ──
   // Road / local transfers now move directly under itinerary days (activities)
   const roadTransfersByDay: Record<number, any[]> = {};
 
@@ -1047,12 +1048,14 @@ export const importFromItinerary = asyncHandler(async (req: Request, res: Respon
       });
     }
 
-    // From pkg.transfers[] — ONLY trains and flights go to transports; all road transfers go to itinerary days
+    // From pkg.transfers[] — flights, trains, and intercity buses go to transports; all other road transfers go to itinerary days
     for (const transfer of (pkg.transfers || [])) {
       const tType = transfer.legs && transfer.legs.length > 0 ? (transfer.legs[0]?.transferType || transfer.transferType) : transfer.transferType;
       const mappedType = mapTransferType(tType || transfer.vehicleType);
 
-      if (mappedType === 'flight' || mappedType === 'train') {
+      if (mappedType === 'flight' || mappedType === 'train' || mappedType === 'bus') {
+        const defaultVehicle = mappedType === 'train' ? 'Train' : mappedType === 'bus' ? 'Intercity Bus' : 'Flight';
+        const defaultTitle = mappedType === 'train' ? 'Train Journey' : mappedType === 'bus' ? 'Intercity Bus' : 'Flight';
         let legs: object[];
         if (transfer.legs && transfer.legs.length > 0) {
           legs = transfer.legs.map((leg: any) => ({
@@ -1060,7 +1063,7 @@ export const importFromItinerary = asyncHandler(async (req: Request, res: Respon
             to:          leg.to || '',
             date:        computeDate(transfer.day),
             tripDay:     transfer.day ? `Day ${transfer.day}` : '',
-            vehicleType: leg.vehicleType || leg.transferType || (mappedType === 'train' ? 'Train' : 'Flight'),
+            vehicleType: leg.vehicleType || leg.transferType || defaultVehicle,
             notes:       leg.stops && leg.stops.length > 0 ? `Stops: ${leg.stops.join(', ')}` : '',
           }));
         } else {
@@ -1069,7 +1072,7 @@ export const importFromItinerary = asyncHandler(async (req: Request, res: Respon
             to:          transfer.to || '',
             date:        computeDate(transfer.day),
             tripDay:     transfer.day ? `Day ${transfer.day}` : '',
-            vehicleType: transfer.vehicleType || transfer.transferType || (mappedType === 'train' ? 'Train' : 'Flight'),
+            vehicleType: transfer.vehicleType || transfer.transferType || defaultVehicle,
             notes:       [transfer.description || '', ...(transfer.details || []), transfer.stops?.length ? `Stops: ${transfer.stops.join(', ')}` : ''].filter(Boolean).join(' · '),
           }];
         }
@@ -1077,7 +1080,7 @@ export const importFromItinerary = asyncHandler(async (req: Request, res: Respon
         transportDocs.push({
           operation: opId,
           type:          mappedType,
-          title:         transfer.title || (mappedType === 'train' ? 'Train Journey' : 'Flight'),
+          title:         transfer.title || defaultTitle,
           vendorName:    '',
           vendorContact: '',
           vendorEmail:   '',
@@ -1461,11 +1464,13 @@ export const allotCustomerPaymentAdvance = asyncHandler(async (req: Request, res
   const samplePaidDate = unassignedPayments[0]?.paidDate || new Date();
   const sampleDueDate = unassignedPayments[0]?.dueDate || new Date();
 
-  let flightOrTrainLabel = 'Flights & Trains Payment';
+  let flightOrTrainLabel = 'Flights / Trains / Bus Payment';
   if (validAllocations.some((a: any) => a.category === 'flight')) {
     const opTransports = await OperationTransport.find({ operation: operationId }).select('type').lean();
     if (opTransports.length > 0 && opTransports.every((t: any) => t.type === 'train')) {
       flightOrTrainLabel = 'Train Ticket Payment';
+    } else if (opTransports.length > 0 && opTransports.every((t: any) => t.type === 'bus')) {
+      flightOrTrainLabel = 'Intercity Bus Ticket Payment';
     } else if (opTransports.length > 0 && opTransports.every((t: any) => t.type === 'flight')) {
       flightOrTrainLabel = 'Flight Ticket Payment';
     }
@@ -1799,10 +1804,11 @@ export const addOperationPassenger = asyncHandler(async (req: Request, res: Resp
       if (rawFlightPrice > 0) {
         const opTransports = await OperationTransport.find({ operation: operation._id }).select('type').lean();
         const isTrainOnlyOp = opTransports.length > 0 && opTransports.every((t: any) => t.type === 'train');
+        const isBusOnlyOp = opTransports.length > 0 && opTransports.every((t: any) => t.type === 'bus');
         await CustomerPayment.create({
           operation: operation._id,
           booking: booking._id,
-          milestone: `${isTrainOnlyOp ? 'Train' : 'Flight'} Booking - ${sanitizedPassenger.name || 'Passenger'}`,
+          milestone: `${isTrainOnlyOp ? 'Train' : isBusOnlyOp ? 'Intercity Bus' : 'Flight'} Booking - ${sanitizedPassenger.name || 'Passenger'}`,
           category: 'flight',
           amount: rawFlightPrice,
           paidAmount: 0,
@@ -1943,10 +1949,11 @@ export const addOperationPassenger = asyncHandler(async (req: Request, res: Resp
     if (rawFlightPrice > 0) {
       const opTransports = await OperationTransport.find({ operation: operation._id }).select('type').lean();
       const isTrainOnlyOp = opTransports.length > 0 && opTransports.every((t: any) => t.type === 'train');
+      const isBusOnlyOp = opTransports.length > 0 && opTransports.every((t: any) => t.type === 'bus');
       await CustomerPayment.create({
         operation: operation._id,
         booking: newBooking._id,
-        milestone: `${isTrainOnlyOp ? 'Train' : 'Flight'} Booking - ${sanitizedPassenger.name || 'Passenger'}`,
+        milestone: `${isTrainOnlyOp ? 'Train' : isBusOnlyOp ? 'Intercity Bus' : 'Flight'} Booking - ${sanitizedPassenger.name || 'Passenger'}`,
         category: 'flight',
         amount: rawFlightPrice,
         paidAmount: 0,

@@ -9,24 +9,26 @@ export interface ITransferLeg {
   vehicleType: string;   // free text: Car, SUV, Bus, Flight, Train, Ferry, etc.
   notes: string;         // leg-specific notes
   pnr?: string;
-  airline?: string;      // Airline or Railway name e.g. "IndiGo", "Thai Airways"
-  flightNumber?: string; // Flight or Train number e.g. "6E-1054", "TG-317"
+  airline?: string;      // Airline, Railway, or Bus Operator name e.g. "IndiGo", "HK Buslines"
+  flightNumber?: string; // Flight, Train, or Bus service number e.g. "6E-1054", "Sleeper AC"
   departureTime?: string;
   arrivalTime?: string;
   driverName?: string;
   driverContact?: string;
   vehicleNumber?: string;
   duration?: string;
+  ticketUrl?: string;
 }
 
 // ─── Parent document interface ────────────────────────────────────────────────
 export interface IOperationTransport extends Document {
   operation: mongoose.Types.ObjectId;
-  type: string;
+  type: string;            // 'flight' | 'train' | 'bus' | 'road' | 'ferry' | 'cruise' | 'other'
   title: string;           // e.g. "Airport Transfer - Day 1" (auto-filled from itinerary)
   airline?: string;
   flightNumber?: string;
   pnr?: string;
+  ticketUrl?: string;
   vendorName: string;      // e.g. "Ravi Travels" (filled manually by ops team)
   vendorContact: string;
   vendorEmail: string;
@@ -63,6 +65,7 @@ const legSchema = new Schema<ITransferLeg>(
     driverContact:{ type: String, default: '' },
     vehicleNumber:{ type: String, default: '' },
     duration:    { type: String, default: '' },
+    ticketUrl:   { type: String, default: '' },
   },
   { _id: true }
 );
@@ -76,6 +79,7 @@ const schema = new Schema<IOperationTransport>(
     airline:       { type: String, default: '' },
     flightNumber:  { type: String, default: '' },
     pnr:           { type: String, default: '' },
+    ticketUrl:     { type: String, default: '' },
     vendorName:    { type: String, default: '' },
     vendorContact: { type: String, default: '' },
     vendorEmail:   { type: String, default: '' },

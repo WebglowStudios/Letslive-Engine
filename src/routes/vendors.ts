@@ -259,7 +259,7 @@ router.get('/:id/assignments', asyncHandler(async (req: Request, res: Response) 
     bkg.parts.push({
       _id: tr._id.toString(),
       category: 'transport',
-      title: tr.title || (tr.legs?.[0]?.from ? `${tr.legs[0].from} to ${tr.legs[0].to}` : 'Flight / Train / Transfer'),
+      title: tr.title || (tr.legs?.[0]?.from ? `${tr.legs[0].from} to ${tr.legs[0].to}` : 'Flight / Train / Bus / Transfer'),
       subtitle: legsSummary,
       type: tr.type || 'transport',
       vendorCost: cost,
