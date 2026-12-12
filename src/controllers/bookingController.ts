@@ -1626,15 +1626,17 @@ export const updateBookingPrimaryTraveller = asyncHandler(async (req: Request, r
 
   if (op) {
     const fullName = `${firstName || ''} ${lastName || ''}`.trim();
+    let opChanged = false;
     if (op.customers && op.customers.length > 0 && op.bookings.length <= 1) {
       // New ops — update customer snapshot
       op.customers[0].name = fullName || op.customers[0].name;
       op.customers[0].email = email || op.customers[0].email;
       op.customers[0].phone = phone || op.customers[0].phone;
       op.markModified('customers');
-      await op.save();
-    } else if ((op as any).customer) {
-      // Legacy ops — update the customer (singular) snapshot
+      opChanged = true;
+    }
+    if ((op as any).customer && op.bookings.length <= 1) {
+      // Keep legacy/singular customer snapshot in sync so reads never show stale name/contact
       (op as any).customer = {
         ...(op as any).customer,
         name: fullName || (op as any).customer.name,
@@ -1642,6 +1644,9 @@ export const updateBookingPrimaryTraveller = asyncHandler(async (req: Request, r
         phone: phone || (op as any).customer.phone,
       };
       op.markModified('customer');
+      opChanged = true;
+    }
+    if (opChanged) {
       await op.save();
     }
   }
