@@ -863,19 +863,47 @@ export const getBookingById = asyncHandler(async (req: Request, res: Response) =
   // Synchronize paidAmount with actual CustomerPayment cards if they exist
   const CustomerPayment = (await import('../models/CustomerPayment.js')).default;
   const Operation = (await import('../models/Operation.js')).default;
+  const OperationTransport = (await import('../models/OperationTransport.js')).default;
+  const OperationAccommodation = (await import('../models/OperationAccommodation.js')).default;
+  const OperationActivity = (await import('../models/OperationActivity.js')).default;
 
   let payments: any[] = [];
+  let operationSummary: any = null;
   const operation = await Operation.findOne({
     $or: [{ bookings: booking._id }, { booking: booking._id }]
-  });
-  if (operation && (operation.bookings?.length || 0) <= 1) {
-    payments = await CustomerPayment.find({ operation: operation._id });
-    // Auto-repair any cards missing the booking reference on single-booking operations
-    const brokenCards = payments.filter(p => !p.booking);
-    for (const p of brokenCards) {
-      p.booking = booking._id;
-      await p.save();
+  }).lean();
+  if (operation) {
+    const [opTransports, opAccommodations, opActivities] = await Promise.all([
+      OperationTransport.find({ operation: operation._id }).sort({ 'legs.0.date': 1, createdAt: 1 }).lean(),
+      OperationAccommodation.find({ operation: operation._id }).sort({ checkIn: 1, createdAt: 1 }).lean(),
+      OperationActivity.find({ operation: operation._id }).sort({ date: 1, createdAt: 1 }).lean(),
+    ]);
+    if ((operation.bookings?.length || 0) <= 1) {
+      payments = await CustomerPayment.find({ operation: operation._id });
+      // Auto-repair any cards missing the booking reference on single-booking operations
+      const brokenCards = payments.filter(p => !p.booking);
+      for (const p of brokenCards) {
+        p.booking = booking._id;
+        await p.save();
+      }
+    } else {
+      payments = await CustomerPayment.find({ booking: booking._id });
     }
+    operationSummary = {
+      _id: operation._id,
+      operationId: operation.operationId,
+      travelDates: operation.travelDates,
+      customPricing: operation.customPricing,
+      sellingPrice: operation.sellingPrice,
+      visaCost: operation.visaCost,
+      insuranceCost: operation.insuranceCost,
+      miscCharges: operation.miscCharges,
+      taxInvoice: (operation as any).taxInvoice,
+      transports: opTransports,
+      accommodations: opAccommodations,
+      activities: opActivities,
+      customerPayments: payments.map((p: any) => (typeof p.toObject === 'function' ? p.toObject() : p)),
+    };
   } else {
     payments = await CustomerPayment.find({ booking: booking._id });
   }
@@ -906,6 +934,7 @@ export const getBookingById = asyncHandler(async (req: Request, res: Response) =
   const bookingData = {
     ...booking.toObject(),
     operationStatus: operation?.status || null,
+    operationSummary,
     isVendorConfirmed,
     voucherAvailable: isVendorConfirmed,
   };
@@ -1763,5 +1792,29 @@ export const updateBookingHotelOptions = asyncHandler(async (req: Request, res: 
     priceDelta,
     newTotal: booking.totalAmount,
   });
+});
+
+// @desc    Save customized Tax Invoice configuration for a booking (and synced single-booking operation)
+// @route   PUT /api/bookings/:id/tax-invoice
+// @access  Admin/Manager/Staff
+export const updateBookingTaxInvoice = asyncHandler(async (req: Request, res: Response) => {
+  const { taxInvoice } = req.body;
+  const booking = await Booking.findById(req.params.id);
+  if (!booking) throw new AppError('Booking not found', 404);
+
+  booking.taxInvoice = taxInvoice;
+  booking.markModified('taxInvoice');
+  await booking.save();
+
+  const op = await Operation.findOne({
+    $or: [{ bookings: booking._id }, { booking: booking._id }],
+  });
+  if (op && (op.bookings?.length || 0) <= 1) {
+    op.taxInvoice = taxInvoice;
+    op.markModified('taxInvoice');
+    await op.save();
+  }
+
+  res.status(200).json({ status: 'success', data: booking.taxInvoice });
 });
 

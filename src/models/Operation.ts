@@ -53,6 +53,7 @@ export interface IOperation extends Document {
   incentiveAmount?: number;
   status: 'planning' | 'booked' | 'vendor-confirmed' | 'in-progress' | 'completed' | 'cancelled';
   voucherGenerated: boolean;
+  taxInvoice?: Record<string, any>;
   notes: string;
   createdAt: Date;
   updatedAt: Date;
@@ -123,6 +124,7 @@ export interface IOperation extends Document {
       default: 'planning',
     },
     voucherGenerated: { type: Boolean, default: false },
+    taxInvoice: { type: Schema.Types.Mixed },
     notes: { type: String, default: '' },
   },
   { timestamps: true }

@@ -238,15 +238,15 @@ export const getOperationById = asyncHandler(async (req: Request, res: Response)
     path: 'bookings',
     select: 'bookingId brand totalAmount paidAmount paymentStatus travellersDetails primaryTraveller travellers dateChangeHistory package selectedHotelOptions hotelUpgradeTotal',
     populate: [
-      { path: 'package', select: 'name slug isCustom description itinerary adultCount childCount isInternational visaIncluded flightsIncluded trainsIncluded hideTrainInfo mergeHotelAndActivity flightPrice landCost hotelPrice activityPrice transferPrice activityAndTransportPrice extraMealsIncluded extraMealsCount extraMealsPrice visaPrice trainPrice cruiseIncluded cruisePrice flights stays' }
+      { path: 'package', select: 'name slug isCustom description itinerary inclusions exclusions priceUnit adultCount childCount isInternational visaIncluded flightsIncluded trainsIncluded hideTrainInfo mergeHotelAndActivity flightPrice landCost hotelPrice activityPrice transferPrice activityAndTransportPrice extraMealsIncluded extraMealsCount extraMealsPrice visaPrice trainPrice cruiseIncluded cruisePrice flights stays' }
     ]
   }).populate({
     path: 'booking',
-    select: 'bookingId brand totalAmount paidAmount paymentStatus travellersDetails primaryTraveller travellers dateChangeHistory package selectedHotelOptions hotelUpgradeTotal',
+    select: 'bookingId brand totalAmount paidAmount paymentStatus travellersDetails primaryTraveller travellers dateChangeHistory package selectedHotelOptions hotelUpgradeTotal taxInvoice',
     populate: [
-      { path: 'package', select: 'name slug isCustom description itinerary adultCount childCount isInternational visaIncluded flightsIncluded trainsIncluded hideTrainInfo mergeHotelAndActivity flightPrice landCost hotelPrice activityPrice transferPrice activityAndTransportPrice extraMealsIncluded extraMealsCount extraMealsPrice visaPrice trainPrice cruiseIncluded cruisePrice flights stays' }
+      { path: 'package', select: 'name slug isCustom description itinerary inclusions exclusions priceUnit adultCount childCount isInternational visaIncluded flightsIncluded trainsIncluded hideTrainInfo mergeHotelAndActivity flightPrice landCost hotelPrice activityPrice transferPrice activityAndTransportPrice extraMealsIncluded extraMealsCount extraMealsPrice visaPrice trainPrice cruiseIncluded cruisePrice flights stays' }
     ]
-  }).populate('package', 'name slug isCustom description itinerary isInternational visaIncluded flightsIncluded trainsIncluded hideTrainInfo mergeHotelAndActivity flightPrice landCost hotelPrice activityPrice transferPrice activityAndTransportPrice extraMealsIncluded extraMealsCount extraMealsPrice visaPrice trainPrice cruiseIncluded cruisePrice flights stays').populate('assignedTo', 'firstName lastName email').populate('salesperson', 'firstName lastName email');
+  }).populate('package', 'name slug isCustom description itinerary inclusions exclusions priceUnit isInternational visaIncluded flightsIncluded trainsIncluded hideTrainInfo mergeHotelAndActivity flightPrice landCost hotelPrice activityPrice transferPrice activityAndTransportPrice extraMealsIncluded extraMealsCount extraMealsPrice visaPrice trainPrice cruiseIncluded cruisePrice flights stays').populate('assignedTo', 'firstName lastName email').populate('salesperson', 'firstName lastName email');
   if (!operation) throw new AppError('Operation not found', 404);
   const opsAssigneeId = (operation.assignedTo as any)?._id?.toString() || operation.assignedTo?.toString();
   const opSalespersonId = (operation.salesperson as any)?._id?.toString() || operation.salesperson?.toString();
@@ -385,6 +385,10 @@ export const updateOperation = asyncHandler(async (req: Request, res: Response) 
       { _id: { $in: bookingIds } },
       { bookingStatus }
     );
+  }
+
+  if (req.body.taxInvoice && bookingIds.length === 1) {
+    await Booking.findByIdAndUpdate(bookingIds[0], { taxInvoice: req.body.taxInvoice });
   }
 
   res.status(200).json({ status: 'success', data: operation });

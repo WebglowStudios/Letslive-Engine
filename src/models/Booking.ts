@@ -90,6 +90,7 @@ export interface IBooking extends Document {
   cancelledAt?: Date;
   selectedHotelOptions?: ISelectedHotelOption[];
   hotelUpgradeTotal?: number;
+  taxInvoice?: Record<string, any>;
   pendingJoiners?: IPendingJoiner[];
   createdAt: Date;
   updatedAt: Date;
@@ -210,6 +211,7 @@ const bookingSchema = new Schema<IBooking>(
       },
     ],
     hotelUpgradeTotal: { type: Number, default: 0 },
+    taxInvoice: { type: Schema.Types.Mixed },
     pendingJoiners: [
       {
         token: { type: String, required: true },
