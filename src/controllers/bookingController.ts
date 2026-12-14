@@ -637,7 +637,7 @@ export const createManualBooking = asyncHandler(async (req: Request, res: Respon
     }
   }
 
-  const paid = offlinePayment?.paidAmount || 0;
+  const paid = Number(offlinePayment?.paidAmount) || 0;
 
   // If a payment amount was entered, route it through Finance Approval
   // (same flow as the ops payment tab — admin must approve before paidAmount is updated)

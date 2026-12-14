@@ -87,15 +87,15 @@ export const getStaff = asyncHandler(async (_req: Request, res: Response) => {
 // @desc    Create a staff member OR customer account
 // @route   POST /api/admin/staff
 export const createStaff = asyncHandler(async (req: Request, res: Response) => {
-  const { firstName, lastName, email, role, password, phone, enquiryId } = req.body;
+  const { firstName, lastName, email, role = 'user', password, phone, enquiryId } = req.body;
 
-  if (!firstName || !lastName || !email || !password) {
-    throw new AppError('Please provide all required fields', 400);
+  if (!firstName || !email || !password) {
+    throw new AppError('First name, email and password are required', 400);
   }
 
   const requestingRole = req.user!.role;
 
-  // Non-admins can only create customer accounts (user/guest)
+  // Non-admins (without staff.create) can only create customer accounts (user/guest)
   const adminRoles = ['admin'];
   const customerRoles = ['user', 'guest'];
   const allAllowed = ['admin', 'manager', 'sales-manager', 'ops-manager', 'sales-staff', 'ops-staff', 'staff', 'user', 'guest'];
@@ -114,9 +114,11 @@ export const createStaff = asyncHandler(async (req: Request, res: Response) => {
     throw new AppError('Email already in use', 400);
   }
 
+  const normalizedLastName = (lastName && String(lastName).trim()) ? String(lastName).trim() : '-';
+
   const user = await User.create({
-    firstName,
-    lastName,
+    firstName: String(firstName).trim(),
+    lastName: normalizedLastName,
     email: email.toLowerCase(),
     password,
     viewablePassword: encryptPassword(password),

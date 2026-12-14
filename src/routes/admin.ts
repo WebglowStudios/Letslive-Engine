@@ -6,7 +6,7 @@ import {
   updateStaff,
   deleteStaff,
 } from '../controllers/adminController.js';
-import { protect, requirePermission } from '../middleware/auth.js';
+import { protect, requirePermission, staffOnly } from '../middleware/auth.js';
 import { asyncHandler } from '../middleware/asyncHandler.js';
 import { Request, Response } from 'express';
 import ActivityLog from '../models/ActivityLog.js';
@@ -19,9 +19,9 @@ router.use(protect);
 // Dashboard stats — accessible by all staff+
 router.get('/stats', requirePermission('dashboard.view'), getDashboardStats);
 
-// Staff management — admin only for sensitive roles, manager can create customers
+// Staff creation requires admin/staff.create (enforced in createStaff); staff+ can create customer accounts ('user'/'guest')
 router.get('/staff', requirePermission('staff.view'), getStaff);
-router.post('/staff', protect, requirePermission('staff.create'), createStaff);
+router.post('/staff', protect, staffOnly, createStaff);
 router.put('/staff/:id', requirePermission('staff.edit'), updateStaff);
 router.delete('/staff/:id', requirePermission('staff.delete'), deleteStaff);
 

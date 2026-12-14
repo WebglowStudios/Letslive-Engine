@@ -17,6 +17,7 @@ export const getPendingApprovals = asyncHandler(async (req: Request, res: Respon
   const [bookingApprovals, opsApprovals] = await Promise.all([
     Booking.find({ paymentFinanceStatus: 'pending_approval' })
       .populate('user', 'firstName lastName email')
+      .populate('package', 'name')
       .populate('financeDetails.requestedBy', 'firstName lastName')
       .sort({ updatedAt: -1 }),
     CustomerPayment.find({ financeStatus: 'pending_approval' })
@@ -98,6 +99,7 @@ export const processApproval = asyncHandler(async (req: Request, res: Response) 
           status: 'converted',
           conversionValue: booking.totalAmount,
           bookingRef: booking._id,
+          unifiedBookingId: booking.bookingId,
           $push: {
             notes: {
               text: `Finance approved offline payment of ₹${approvedAmount.toLocaleString('en-IN')}. Booking #${refCode} confirmed and lead marked as converted.`,
