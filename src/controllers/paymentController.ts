@@ -422,6 +422,10 @@ function getBookingPaySummary(booking: any) {
   const firstName = booking.primaryTraveller?.firstName || usr?.firstName || '';
   const lastName = booking.primaryTraveller?.lastName || usr?.lastName || '';
   const customerName = `${firstName} ${lastName}`.trim() || 'Guest';
+  const rawDur = pkg?.duration;
+  const formattedDuration = typeof rawDur === 'object' && rawDur !== null
+    ? `${rawDur.nights ?? 0}N / ${rawDur.days ?? 0}D`
+    : String(rawDur || '');
 
   return {
     _id: String(booking._id),
@@ -431,7 +435,7 @@ function getBookingPaySummary(booking: any) {
     paymentFinanceStatus: booking.paymentFinanceStatus,
     packageName: pkg?.name || 'Holiday Package',
     packageSlug: pkg?.slug || '',
-    duration: pkg?.duration || '',
+    duration: formattedDuration,
     travelDate: booking.travelDate,
     returnDate: booking.returnDate,
     customerName,
