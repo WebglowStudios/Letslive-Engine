@@ -575,7 +575,7 @@ export const getAllEnquiries = asyncHandler(async (req: Request, res: Response) 
     }
   }
   if (req.query.type) filter.type = req.query.type;
-  
+
   const fullAccessRoles = ['admin', 'manager', 'sales-manager'];
   if (!fullAccessRoles.includes(req.user?.role || '')) {
     filter.assignedTo = req.user?._id;
@@ -781,7 +781,7 @@ export const getEnquiryById = asyncHandler(async (req: Request, res: Response) =
     .populate('notes.by', 'firstName lastName')
     .populate('callLog.by', 'firstName lastName')
     .populate('timeline.by', 'firstName lastName')
-    .populate('bookingRef', 'bookingId bookingStatus paymentStatus paymentFinanceStatus totalAmount paidAmount');
+    .populate('bookingRef', 'bookingId bookingStatus paymentStatus paymentFinanceStatus totalAmount paidAmount paymentLinkToken paymentLinkAmount');
 
   if (!enquiry) {
     throw new AppError('Enquiry not found', 404);
@@ -886,14 +886,14 @@ export const updateEnquiry = asyncHandler(async (req: Request, res: Response) =>
 
   // ── Contact / identity fields ──────────────────────────────────────────────
   if (req.body.firstName !== undefined) enquiry.firstName = req.body.firstName;
-  if (req.body.lastName  !== undefined) enquiry.lastName  = req.body.lastName;
-  if (req.body.email     !== undefined) enquiry.email     = req.body.email;
-  if (req.body.phone     !== undefined) enquiry.phone     = req.body.phone;
-  if (req.body.destination   !== undefined) enquiry.destination   = req.body.destination;
-  if (req.body.travelDate    !== undefined) enquiry.travelDate    = req.body.travelDate ? new Date(req.body.travelDate) : undefined;
-  if (req.body.packageName   !== undefined) enquiry.packageName   = req.body.packageName;
-  if (req.body.source        !== undefined) enquiry.source        = req.body.source;
-  if (req.body.departureId   !== undefined) enquiry.departureId   = req.body.departureId;
+  if (req.body.lastName !== undefined) enquiry.lastName = req.body.lastName;
+  if (req.body.email !== undefined) enquiry.email = req.body.email;
+  if (req.body.phone !== undefined) enquiry.phone = req.body.phone;
+  if (req.body.destination !== undefined) enquiry.destination = req.body.destination;
+  if (req.body.travelDate !== undefined) enquiry.travelDate = req.body.travelDate ? new Date(req.body.travelDate) : undefined;
+  if (req.body.packageName !== undefined) enquiry.packageName = req.body.packageName;
+  if (req.body.source !== undefined) enquiry.source = req.body.source;
+  if (req.body.departureId !== undefined) enquiry.departureId = req.body.departureId;
 
   // NOTE: Enquiry contact fields (firstName, email, phone, etc.) are intentionally
   // NOT synced back to the linked User account. The enquiry document is lead-capture
@@ -965,7 +965,7 @@ export const updateEnquiry = asyncHandler(async (req: Request, res: Response) =>
   // ── Follow-up date / notes ────────────────────────────────────────────────
   if (req.body.followUpDate !== undefined) {
     enquiry.followUpDate = req.body.followUpDate ? new Date(req.body.followUpDate) : undefined;
-    
+
     if (req.body.followUpDate) {
       const dateObj = new Date(req.body.followUpDate);
       const hasTime = dateObj.getHours() !== 0 || dateObj.getMinutes() !== 0;
@@ -1241,13 +1241,13 @@ export const logCall = asyncHandler(async (req: Request, res: Response) => {
 
   const formattedCallback = parsedCallbackDate
     ? parsedCallbackDate.toLocaleString('en-IN', {
-        day: 'numeric',
-        month: 'short',
-        year: 'numeric',
-        hour: 'numeric',
-        minute: '2-digit',
-        hour12: true,
-      })
+      day: 'numeric',
+      month: 'short',
+      year: 'numeric',
+      hour: 'numeric',
+      minute: '2-digit',
+      hour12: true,
+    })
     : '';
 
   enquiry.timeline.push({
@@ -1259,8 +1259,8 @@ export const logCall = asyncHandler(async (req: Request, res: Response) => {
     description: notes
       ? `"${notes}"`
       : outcome === 'callback-scheduled' && formattedCallback
-      ? `Customer requested a callback on ${formattedCallback}`
-      : undefined,
+        ? `Customer requested a callback on ${formattedCallback}`
+        : undefined,
     by: user._id,
     byName: actorName,
     date: new Date(),
@@ -1411,7 +1411,7 @@ export const bulkUpdateEnquiries = asyncHandler(async (req: Request, res: Respon
 export const getEnquiryStats = asyncHandler(async (req: Request, res: Response) => {
   const now = new Date();
   const period = (req.query.period as string) || (req.query.from ? 'custom' : 'month');
-  
+
   let fromDate: Date | null = null;
   const toDate = req.query.to ? new Date(req.query.to as string) : now;
 
@@ -1970,7 +1970,7 @@ export const exportEnquiries = asyncHandler(async (req: Request, res: Response) 
   }
   if (req.query.destination) filter.destination = new RegExp(req.query.destination as string, 'i');
   if (req.query.travellerCount) filter.travellerCount = parseInt(req.query.travellerCount as string);
-  
+
   if (req.query.from || req.query.to) {
     const dateFilter: Record<string, Date> = {};
     if (req.query.from) dateFilter.$gte = new Date(req.query.from as string);

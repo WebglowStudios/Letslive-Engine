@@ -391,3 +391,301 @@ export const generatePaymentLink = asyncHandler(async (req: Request, res: Respon
     throw new AppError('Failed to generate Razorpay Payment Link', 500);
   }
 });
+
+function verifyPayTokenMatch(expected?: string, provided?: string): boolean {
+  if (!expected || !provided || expected.length !== provided.length) return false;
+  return crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(provided));
+}
+
+function getBookingPaySummary(booking: any) {
+  const pkg = booking.package as any;
+  const usr = booking.user as any;
+  const remainingAmount = Math.max(0, (Number(booking.totalAmount) || 0) - (Number(booking.paidAmount) || 0));
+  const rawSuggested = Number(booking.paymentLinkAmount) || 0;
+  const suggestedAmount = remainingAmount > 0
+    ? (rawSuggested > 0 && rawSuggested <= remainingAmount ? rawSuggested : remainingAmount)
+    : 0;
+
+  const firstName = booking.primaryTraveller?.firstName || usr?.firstName || '';
+  const lastName = booking.primaryTraveller?.lastName || usr?.lastName || '';
+  const customerName = `${firstName} ${lastName}`.trim() || 'Guest';
+
+  return {
+    _id: String(booking._id),
+    bookingId: booking.bookingId,
+    bookingStatus: booking.bookingStatus,
+    paymentStatus: booking.paymentStatus,
+    packageName: pkg?.name || 'Holiday Package',
+    packageSlug: pkg?.slug || '',
+    duration: pkg?.duration || '',
+    travelDate: booking.travelDate,
+    returnDate: booking.returnDate,
+    customerName,
+    customerEmail: booking.primaryTraveller?.email || booking.contactEmail || usr?.email || '',
+    customerPhone: booking.primaryTraveller?.phone || booking.contactPhone || usr?.phone || '',
+    travellers: booking.travellers || { adults: 1, children: 0, infants: 0 },
+    travellerNames: Array.isArray(booking.travellersDetails)
+      ? booking.travellersDetails.map((t: any) => ({
+          name: t?.name || 'Traveller',
+          type: t?.type || 'adult',
+          age: t?.age,
+        }))
+      : [],
+    totalAmount: Number(booking.totalAmount) || 0,
+    paidAmount: Number(booking.paidAmount) || 0,
+    remainingAmount,
+    suggestedAmount,
+    keyId: env.RAZORPAY_KEY_ID,
+  };
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// POST /api/payments/booking-link/:bookingId (Staff+)
+// Generates or updates a no-login client review & pay link token
+// Body: { requestedAmount?: number, regenerate?: boolean }
+// ─────────────────────────────────────────────────────────────────────────────
+export const generateBookingPayLink = asyncHandler(async (req: Request, res: Response) => {
+  const bookingId = String(req.params.bookingId || '').trim();
+  const { requestedAmount, regenerate } = req.body as {
+    requestedAmount?: number;
+    regenerate?: boolean;
+  };
+
+  const query = /^[a-fA-F0-9]{24}$/.test(bookingId)
+    ? Booking.findById(bookingId)
+    : Booking.findOne({ bookingId });
+  const booking = await query;
+
+  if (!booking) {
+    throw new AppError('Booking not found', 404);
+  }
+  if (booking.bookingStatus === 'cancelled') {
+    throw new AppError('Cannot generate payment link for a cancelled booking', 400);
+  }
+
+  const remainingAmount = Math.max(0, (Number(booking.totalAmount) || 0) - (Number(booking.paidAmount) || 0));
+  if (remainingAmount <= 0) {
+    throw new AppError('This booking is already fully paid', 400);
+  }
+
+  const parsedRequested = requestedAmount !== undefined ? Math.round(Number(requestedAmount)) : remainingAmount;
+  if (isNaN(parsedRequested) || parsedRequested <= 0 || parsedRequested > remainingAmount) {
+    throw new AppError(`Requested amount must be between ₹1 and ₹${remainingAmount.toLocaleString('en-IN')}`, 400);
+  }
+
+  if (!booking.paymentLinkToken || regenerate) {
+    booking.paymentLinkToken = crypto.randomBytes(20).toString('hex');
+  }
+  booking.paymentLinkAmount = parsedRequested;
+  booking.paymentLinkCreatedAt = new Date();
+  await booking.save();
+
+  res.status(200).json({
+    status: 'success',
+    data: {
+      bookingId: String(booking._id),
+      bookingCode: booking.bookingId,
+      token: booking.paymentLinkToken,
+      requestedAmount: parsedRequested,
+      remainingAmount,
+      totalAmount: booking.totalAmount,
+      paidAmount: booking.paidAmount || 0,
+    },
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// GET /api/payments/public-booking/:bookingId/details?token=...
+// Public token-verified endpoint: lets elderly/offline clients review pre-filled info & pay
+// ─────────────────────────────────────────────────────────────────────────────
+export const getPublicBookingPaymentDetails = asyncHandler(async (req: Request, res: Response) => {
+  const bookingId = String(req.params.bookingId || '').trim();
+  const token = String(req.query.token || '').trim();
+
+  if (!/^[a-fA-F0-9]{24}$/.test(bookingId) || !token) {
+    throw new AppError('Invalid payment link', 400);
+  }
+
+  const booking = await Booking.findById(bookingId)
+    .populate('package', 'name slug duration isInternational')
+    .populate('user', 'firstName lastName email phone');
+
+  if (!booking || !verifyPayTokenMatch(booking.paymentLinkToken, token)) {
+    throw new AppError('Invalid or expired payment link', 403);
+  }
+  if (booking.bookingStatus === 'cancelled') {
+    throw new AppError('This booking has been cancelled', 400);
+  }
+
+  res.status(200).json({
+    status: 'success',
+    data: getBookingPaySummary(booking),
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// POST /api/payments/public-booking/:bookingId/create-order
+// Body: { token, customAmount? }
+// ─────────────────────────────────────────────────────────────────────────────
+export const createPublicBookingOrder = asyncHandler(async (req: Request, res: Response) => {
+  const bookingId = String(req.params.bookingId || '').trim();
+  const { token, customAmount } = req.body as { token?: string; customAmount?: number };
+
+  if (!/^[a-fA-F0-9]{24}$/.test(bookingId) || !token) {
+    throw new AppError('Invalid payment link', 400);
+  }
+
+  const booking = await Booking.findById(bookingId);
+  if (!booking || !verifyPayTokenMatch(booking.paymentLinkToken, String(token))) {
+    throw new AppError('Invalid or expired payment link', 403);
+  }
+  if (booking.bookingStatus === 'cancelled') {
+    throw new AppError('This booking has been cancelled', 400);
+  }
+
+  const remainingAmount = Math.max(0, (Number(booking.totalAmount) || 0) - (Number(booking.paidAmount) || 0));
+  if (remainingAmount <= 0) {
+    throw new AppError('This booking is already fully paid', 400);
+  }
+
+  const suggested = booking.paymentLinkAmount && booking.paymentLinkAmount > 0 && booking.paymentLinkAmount <= remainingAmount
+    ? booking.paymentLinkAmount
+    : remainingAmount;
+
+  const chargeAmount = customAmount !== undefined ? Number(customAmount) : suggested;
+  if (isNaN(chargeAmount) || chargeAmount <= 0 || chargeAmount > remainingAmount) {
+    throw new AppError(`Payment amount must be between ₹1 and ₹${remainingAmount.toLocaleString('en-IN')}`, 400);
+  }
+
+  const razorpay = getRazorpay();
+  const paymentType = chargeAmount >= remainingAmount ? 'full' : 'deposit';
+
+  let order;
+  try {
+    order = await razorpay.orders.create({
+      amount: Math.round(chargeAmount * 100),
+      currency: 'INR',
+      receipt: `paylink-${String(booking._id).slice(-8)}`,
+      notes: {
+        bookingId: String(booking._id),
+        internalBookingId: booking.bookingId || '',
+        paymentType,
+        source: 'public_pay_link',
+        baseAmount: String(chargeAmount),
+      },
+    });
+  } catch (rzpErr) {
+    console.error('[Razorpay Error] public-booking orders.create failed:', rzpErr);
+    throw new AppError('Failed to initiate Razorpay order', 500);
+  }
+
+  res.status(200).json({
+    status: 'success',
+    data: {
+      orderId: order.id,
+      amount: chargeAmount,
+      amountPaise: Math.round(chargeAmount * 100),
+      currency: 'INR',
+      keyId: env.RAZORPAY_KEY_ID,
+      bookingId: String(booking._id),
+      internalBookingId: booking.bookingId,
+      paymentType,
+    },
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// POST /api/payments/public-booking/:bookingId/verify
+// Body: { token, razorpay_order_id, razorpay_payment_id, razorpay_signature, amount? }
+// ─────────────────────────────────────────────────────────────────────────────
+export const verifyPublicBookingPayment = asyncHandler(async (req: Request, res: Response) => {
+  const bookingId = String(req.params.bookingId || '').trim();
+  const {
+    token,
+    razorpay_order_id,
+    razorpay_payment_id,
+    razorpay_signature,
+    amount,
+  } = req.body as {
+    token?: string;
+    razorpay_order_id: string;
+    razorpay_payment_id: string;
+    razorpay_signature: string;
+    amount?: number;
+  };
+
+  if (!/^[a-fA-F0-9]{24}$/.test(bookingId) || !token) {
+    throw new AppError('Invalid payment link', 400);
+  }
+
+  const body = `${razorpay_order_id}|${razorpay_payment_id}`;
+  const expectedSignature = crypto
+    .createHmac('sha256', env.RAZORPAY_KEY_SECRET)
+    .update(body)
+    .digest('hex');
+
+  if (expectedSignature !== razorpay_signature) {
+    throw new AppError('Payment verification failed — invalid signature', 400);
+  }
+
+  const booking = await Booking.findById(bookingId).populate('package').populate('user');
+  if (!booking || !verifyPayTokenMatch(booking.paymentLinkToken, String(token))) {
+    throw new AppError('Invalid or expired payment link', 403);
+  }
+
+  // Fetch authoritative amount from Razorpay order to prevent client tampering
+  let verifiedAmountINR = Number(amount) || 0;
+  try {
+    const razorpay = getRazorpay();
+    const order = await razorpay.orders.fetch(razorpay_order_id);
+    if (order?.notes?.bookingId && String(order.notes.bookingId) !== String(booking._id)) {
+      throw new AppError('Order does not match this booking', 400);
+    }
+    const orderAmountINR = Number(order?.notes?.baseAmount) || (Number(order?.amount) || 0) / 100;
+    if (orderAmountINR > 0) {
+      verifiedAmountINR = orderAmountINR;
+    }
+  } catch (err) {
+    if (err instanceof AppError) throw err;
+    console.warn('[verifyPublicBookingPayment] Could not fetch Razorpay order; falling back to verified request amount', err);
+  }
+
+  if (!verifiedAmountINR || verifiedAmountINR <= 0) {
+    throw new AppError('Invalid payment amount', 400);
+  }
+
+  const result = await applySuccessfulBookingPayment({
+    booking,
+    razorpayPaymentId: razorpay_payment_id,
+    amountINR: verifiedAmountINR,
+  });
+
+  if (!result.alreadyProcessed && result.justConfirmed) {
+    const pkg = booking.package as unknown as { _id: string; name: string };
+    const usr = booking.user as unknown as { _id: string; firstName?: string; email?: string };
+    const travellers = booking.travellers as { adults?: number; children?: number };
+    const adults = travellers?.adults || 1;
+    const children = travellers?.children || 0;
+    const recipientEmail = result.payerEmail || usr?.email;
+    const recipientFirstName = booking.primaryTraveller?.firstName || usr?.firstName || 'Customer';
+
+    if (recipientEmail) {
+      sendBookingConfirmation(recipientEmail, recipientFirstName, {
+        bookingId: booking.bookingId || String(booking._id),
+        packageName: pkg?.name || 'Package',
+        travelDate: booking.travelDate
+          ? new Date(booking.travelDate).toLocaleDateString('en-IN', { day: 'numeric', month: 'long', year: 'numeric' })
+          : 'TBD',
+        amount: result.creditedAmount || booking.totalAmount,
+        travellers: `${adults} Adult${adults > 1 ? 's' : ''}${children ? `, ${children} Child${children > 1 ? 'ren' : ''}` : ''}`,
+        brand: booking.brand,
+      }).catch((err) => console.error('Failed to send booking confirmation:', err));
+    }
+  }
+
+  res.status(200).json({
+    status: 'success',
+    message: 'Payment verified and booking updated',
+    data: getBookingPaySummary(result.booking || booking),
+  });
+});

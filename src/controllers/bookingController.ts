@@ -605,6 +605,8 @@ export const createManualBooking = asyncHandler(async (req: Request, res: Respon
     totalAmount,
     offlinePayment,
     specialRequests,
+    collectionMethod,
+    onlinePaymentAmount,
   } = req.body;
 
   if (!customerId) throw new AppError('Customer user ID is required. Please search and select an existing customer account.', 400);
@@ -637,13 +639,21 @@ export const createManualBooking = asyncHandler(async (req: Request, res: Respon
     }
   }
 
-  const paid = Number(offlinePayment?.paidAmount) || 0;
+  const isOnlinePayLink = collectionMethod === 'online_link';
+  const paid = isOnlinePayLink ? 0 : (Number(offlinePayment?.paidAmount) || 0);
+  const requestedOnlineAmt = isOnlinePayLink
+    ? Math.min(
+        totalAmount,
+        Math.max(1, Math.round(Number(onlinePaymentAmount) > 0 ? Number(onlinePaymentAmount) : Number(totalAmount)))
+      )
+    : 0;
+  const paymentLinkToken = isOnlinePayLink ? crypto.randomBytes(20).toString('hex') : undefined;
 
-  // If a payment amount was entered, route it through Finance Approval
+  // If a payment amount was entered (offline mode), route it through Finance Approval
   // (same flow as the ops payment tab — admin must approve before paidAmount is updated)
-  const needsApproval = paid > 0;
+  const needsApproval = !isOnlinePayLink && paid > 0;
 
-  const paymentHistory: any[] = []; // stays empty until finance approval
+  const paymentHistory: any[] = []; // stays empty until finance approval or online payment
 
   const booking = await Booking.create({
     user: customerId,
@@ -658,15 +668,20 @@ export const createManualBooking = asyncHandler(async (req: Request, res: Respon
     selectedHotelOptions: req.body.selectedHotelOptions || [],
     hotelUpgradeTotal: req.body.hotelUpgradeTotal || 0,
     totalAmount,
-    paidAmount: 0,                          // stays 0 until finance approves
-    paymentStatus: 'pending',               // stays pending until finance approves
+    paidAmount: 0,                          // stays 0 until finance approves or client pays online
+    paymentStatus: 'pending',               // stays pending until finance approves or client pays online
     paymentFinanceStatus: needsApproval ? 'pending_approval' : 'none',
-    bookingStatus: needsApproval ? 'pending' : 'staff-confirmed',
+    bookingStatus: (needsApproval || isOnlinePayLink) ? 'pending' : 'staff-confirmed',
     bookingSource: 'admin_manual',
     specialRequests,
     contactEmail: customer.email,
     contactPhone: customer.phone || '',
     paymentHistory,
+    ...(isOnlinePayLink ? {
+      paymentLinkToken,
+      paymentLinkAmount: requestedOnlineAmt,
+      paymentLinkCreatedAt: new Date(),
+    } : {}),
     financeDetails: needsApproval ? {
       paidAmount: paid,
       mode: offlinePayment?.mode || 'cash',
@@ -676,9 +691,9 @@ export const createManualBooking = asyncHandler(async (req: Request, res: Respon
     } : undefined,
   });
 
-  // Auto-create Operation only if payment does not require finance approval
-  // (If payment needs approval, Operation is created upon approval in /finance/approvals)
-  if (!needsApproval) {
+  // Auto-create Operation only if immediately confirmed (₹0 Pay Later)
+  // (For Finance Approval or Client Online Pay Link, Operation is created upon approval / online payment)
+  if (!needsApproval && !isOnlinePayLink) {
     await autoCreateOperationFromBooking(String(booking._id));
   }
 
@@ -687,9 +702,11 @@ export const createManualBooking = asyncHandler(async (req: Request, res: Respon
     const staff = await User.findById(staffId).select('firstName lastName').lean();
     const staffName = staff ? `${staff.firstName} ${staff.lastName}` : 'Staff';
     const refCode = booking.bookingId || String(booking._id).slice(-6).toUpperCase();
-    const paymentNote = needsApproval
-      ? `₹${paid.toLocaleString('en-IN')} via ${offlinePayment?.mode || 'cash'} — pending finance approval`
-      : 'No payment recorded';
+    const paymentNote = isOnlinePayLink
+      ? `Client online pay link generated for ₹${requestedOnlineAmt.toLocaleString('en-IN')}`
+      : needsApproval
+        ? `₹${paid.toLocaleString('en-IN')} via ${offlinePayment?.mode || 'cash'} — pending finance approval`
+        : 'No payment recorded';
 
     const updateDoc: any = {
       user: customerId,
@@ -697,36 +714,46 @@ export const createManualBooking = asyncHandler(async (req: Request, res: Respon
       unifiedBookingId: booking.bookingId,
     };
 
-    if (!needsApproval) {
+    if (!needsApproval && !isOnlinePayLink) {
       updateDoc.status = 'converted';
       updateDoc.conversionValue = totalAmount;
     }
 
-    const timelineEvent = needsApproval
+    const timelineEvent = isOnlinePayLink
       ? {
         type: 'status_change',
-        title: `Booking #${refCode} Created (Pending Finance)`,
-        description: `Manual booking created by ${staffName}. ${paymentNote} (Total: ₹${totalAmount.toLocaleString('en-IN')}). Awaiting finance approval before converting lead.`,
+        title: `Booking #${refCode} Created — Client Pay Link Sent`,
+        description: `Booking details filled by ${staffName}. ${paymentNote} (Total: ₹${totalAmount.toLocaleString('en-IN')}). Lead will auto-convert when client completes online payment.`,
         by: staffId,
         byName: staffName,
         date: new Date(),
-        meta: { bookingId: booking._id, totalAmount, paid, mode: offlinePayment?.mode, pendingApproval: true },
+        meta: { bookingId: booking._id, totalAmount, requestedAmount: requestedOnlineAmt, onlinePayLink: true },
       }
-      : {
-        type: 'converted',
-        title: `Lead converted! Booking #${refCode}`,
-        description: `Manual booking created by ${staffName}. ${paymentNote} (Total: ₹${totalAmount.toLocaleString('en-IN')})`,
-        by: staffId,
-        byName: staffName,
-        date: new Date(),
-        meta: { bookingId: booking._id, totalAmount, paid, mode: offlinePayment?.mode, pendingApproval: false },
-      };
+      : needsApproval
+        ? {
+          type: 'status_change',
+          title: `Booking #${refCode} Created (Pending Finance)`,
+          description: `Manual booking created by ${staffName}. ${paymentNote} (Total: ₹${totalAmount.toLocaleString('en-IN')}). Awaiting finance approval before converting lead.`,
+          by: staffId,
+          byName: staffName,
+          date: new Date(),
+          meta: { bookingId: booking._id, totalAmount, paid, mode: offlinePayment?.mode, pendingApproval: true },
+        }
+        : {
+          type: 'converted',
+          title: `Lead converted! Booking #${refCode}`,
+          description: `Manual booking created by ${staffName}. ${paymentNote} (Total: ₹${totalAmount.toLocaleString('en-IN')})`,
+          by: staffId,
+          byName: staffName,
+          date: new Date(),
+          meta: { bookingId: booking._id, totalAmount, paid, mode: offlinePayment?.mode, pendingApproval: false },
+        };
 
     await Enquiry.findByIdAndUpdate(enquiryId, {
       ...updateDoc,
       $push: {
         notes: {
-          text: `Manual/offline booking created by ${staffName}. Payment: ${paymentNote}. Booking Ref: ${refCode}`,
+          text: `Manual booking created by ${staffName}. Payment: ${paymentNote}. Booking Ref: ${refCode}`,
           date: new Date(),
           by: staffId,
         },
@@ -735,8 +762,8 @@ export const createManualBooking = asyncHandler(async (req: Request, res: Respon
     });
   }
 
-  // Send booking confirmation email only if already confirmed (otherwise sent upon finance approval)
-  if (!needsApproval) {
+  // Send booking confirmation email only if already confirmed (otherwise sent upon finance approval / online payment)
+  if (!needsApproval && !isOnlinePayLink) {
     sendBookingConfirmation(
       customer.email,
       customer.firstName,

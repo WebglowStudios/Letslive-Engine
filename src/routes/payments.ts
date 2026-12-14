@@ -1,6 +1,15 @@
 import { Router } from 'express';
-import { createOrder, verifyPayment, getPaymentConfig, generatePaymentLink } from '../controllers/paymentController.js';
-import { protect } from '../middleware/auth.js';
+import {
+  createOrder,
+  verifyPayment,
+  getPaymentConfig,
+  generatePaymentLink,
+  generateBookingPayLink,
+  getPublicBookingPaymentDetails,
+  createPublicBookingOrder,
+  verifyPublicBookingPayment,
+} from '../controllers/paymentController.js';
+import { protect, staffOnly } from '../middleware/auth.js';
 
 const router = Router();
 
@@ -11,8 +20,13 @@ router.get('/config/:packageId', getPaymentConfig);
 router.post('/create-order', protect, createOrder);
 router.post('/verify', protect, verifyPayment);
 
-// Admin / Staff only (assuming protect allows staff, else restrictTo('admin', 'staff'))
-// For now using `protect` as per existing structure
+// Admin / Staff only
 router.post('/create-link', protect, generatePaymentLink);
+router.post('/booking-link/:bookingId', protect, staffOnly, generateBookingPayLink);
+
+// Public token-verified — staff fills booking info, client reviews summary & pays
+router.get('/public-booking/:bookingId/details', getPublicBookingPaymentDetails);
+router.post('/public-booking/:bookingId/create-order', createPublicBookingOrder);
+router.post('/public-booking/:bookingId/verify', verifyPublicBookingPayment);
 
 export default router;
