@@ -397,10 +397,23 @@ function verifyPayTokenMatch(expected?: string, provided?: string): boolean {
   return crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(provided));
 }
 
+function getPendingFinanceAmount(booking: any): number {
+  return booking?.paymentFinanceStatus === 'pending_approval'
+    ? Math.max(0, Number(booking?.financeDetails?.paidAmount) || 0)
+    : 0;
+}
+
+function getBookingRemainingPayable(booking: any): number {
+  const total = Number(booking?.totalAmount) || 0;
+  const paid = Number(booking?.paidAmount) || 0;
+  return Math.max(0, total - paid - getPendingFinanceAmount(booking));
+}
+
 function getBookingPaySummary(booking: any) {
   const pkg = booking.package as any;
   const usr = booking.user as any;
-  const remainingAmount = Math.max(0, (Number(booking.totalAmount) || 0) - (Number(booking.paidAmount) || 0));
+  const pendingFinanceAmount = getPendingFinanceAmount(booking);
+  const remainingAmount = getBookingRemainingPayable(booking);
   const rawSuggested = Number(booking.paymentLinkAmount) || 0;
   const suggestedAmount = remainingAmount > 0
     ? (rawSuggested > 0 && rawSuggested <= remainingAmount ? rawSuggested : remainingAmount)
@@ -415,6 +428,7 @@ function getBookingPaySummary(booking: any) {
     bookingId: booking.bookingId,
     bookingStatus: booking.bookingStatus,
     paymentStatus: booking.paymentStatus,
+    paymentFinanceStatus: booking.paymentFinanceStatus,
     packageName: pkg?.name || 'Holiday Package',
     packageSlug: pkg?.slug || '',
     duration: pkg?.duration || '',
@@ -433,6 +447,7 @@ function getBookingPaySummary(booking: any) {
       : [],
     totalAmount: Number(booking.totalAmount) || 0,
     paidAmount: Number(booking.paidAmount) || 0,
+    pendingFinanceAmount,
     remainingAmount,
     suggestedAmount,
     keyId: env.RAZORPAY_KEY_ID,
@@ -463,9 +478,14 @@ export const generateBookingPayLink = asyncHandler(async (req: Request, res: Res
     throw new AppError('Cannot generate payment link for a cancelled booking', 400);
   }
 
-  const remainingAmount = Math.max(0, (Number(booking.totalAmount) || 0) - (Number(booking.paidAmount) || 0));
+  const remainingAmount = getBookingRemainingPayable(booking);
   if (remainingAmount <= 0) {
-    throw new AppError('This booking is already fully paid', 400);
+    throw new AppError(
+      getPendingFinanceAmount(booking) > 0
+        ? 'Remaining balance is already awaiting Finance Approval'
+        : 'This booking is already fully paid',
+      400
+    );
   }
 
   const parsedRequested = requestedAmount !== undefined ? Math.round(Number(requestedAmount)) : remainingAmount;
@@ -543,16 +563,21 @@ export const createPublicBookingOrder = asyncHandler(async (req: Request, res: R
     throw new AppError('This booking has been cancelled', 400);
   }
 
-  const remainingAmount = Math.max(0, (Number(booking.totalAmount) || 0) - (Number(booking.paidAmount) || 0));
+  const remainingAmount = getBookingRemainingPayable(booking);
   if (remainingAmount <= 0) {
-    throw new AppError('This booking is already fully paid', 400);
+    throw new AppError(
+      getPendingFinanceAmount(booking) > 0
+        ? 'Remaining balance is currently under verification by our accounts team'
+        : 'This booking is already fully paid',
+      400
+    );
   }
 
   const suggested = booking.paymentLinkAmount && booking.paymentLinkAmount > 0 && booking.paymentLinkAmount <= remainingAmount
     ? booking.paymentLinkAmount
     : remainingAmount;
 
-  const chargeAmount = customAmount !== undefined ? Number(customAmount) : suggested;
+  const chargeAmount = customAmount !== undefined ? Math.round(Number(customAmount)) : suggested;
   if (isNaN(chargeAmount) || chargeAmount <= 0 || chargeAmount > remainingAmount) {
     throw new AppError(`Payment amount must be between ₹1 and ₹${remainingAmount.toLocaleString('en-IN')}`, 400);
   }
@@ -659,6 +684,15 @@ export const verifyPublicBookingPayment = asyncHandler(async (req: Request, res:
     razorpayPaymentId: razorpay_payment_id,
     amountINR: verifiedAmountINR,
   });
+
+  // Update paymentLinkAmount to the updated remaining balance so reloading
+  // after a partial deposit prompts for the remaining balance instead of the old deposit.
+  const targetBooking = result.booking || booking;
+  const nextRemaining = getBookingRemainingPayable(targetBooking);
+  if (!result.alreadyProcessed) {
+    targetBooking.paymentLinkAmount = nextRemaining;
+    await Booking.findByIdAndUpdate(booking._id, { paymentLinkAmount: nextRemaining }).catch(() => {});
+  }
 
   if (!result.alreadyProcessed && result.justConfirmed) {
     const pkg = booking.package as unknown as { _id: string; name: string };

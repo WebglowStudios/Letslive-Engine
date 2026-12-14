@@ -323,6 +323,14 @@ export async function razorpayWebhook(req: Request, res: Response): Promise<void
         return;
       }
 
+      if (notes?.source === 'public_pay_link' && booking.paymentLinkToken) {
+        const pendingFin = booking.paymentFinanceStatus === 'pending_approval'
+          ? Math.max(0, Number(booking.financeDetails?.paidAmount) || 0)
+          : 0;
+        const nextRemaining = Math.max(0, (Number(booking.totalAmount) || 0) - (Number(booking.paidAmount) || 0) - pendingFin);
+        await Booking.findByIdAndUpdate(booking._id, { paymentLinkAmount: nextRemaining }).catch(() => {});
+      }
+
       console.log(`[WEBHOOK] Booking ${bookingId} updated — paidAmount: ₹${booking.paidAmount}, paymentStatus: ${booking.paymentStatus}, bookingStatus: ${booking.bookingStatus}`);
 
       // Respond to Razorpay immediately
