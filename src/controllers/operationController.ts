@@ -518,7 +518,7 @@ export const recalculateOperation = asyncHandler(async (req: Request, res: Respo
   }
 
   // Detect payment milestone installments by category
-  const isFlightPayment = (p: any) => p.category === 'flight' || ((!p.category || p.category === 'all') && ((p.milestone || '').toLowerCase().includes('flight') || (p.milestone || '').toLowerCase().includes('train') || (p.milestone || '').toLowerCase().includes('bus')));
+  const isFlightPayment = (p: any) => p.category === 'flight' || ((!p.category || p.category === 'all') && ((p.milestone || '').toLowerCase().includes('flight') || (p.milestone || '').toLowerCase().includes('train') || (p.milestone || '').toLowerCase().includes('bus') || (p.milestone || '').toLowerCase().includes('ferry') || (p.milestone || '').toLowerCase().includes('cruise')));
   const isHotelPayment = (p: any) => p.category === 'hotel' || ((!p.category || p.category === 'all') && (p.milestone || '').toLowerCase().includes('hotel'));
   const isLandPayment = (p: any) => p.category === 'land' || ((!p.category || p.category === 'all') && (p.milestone || '').toLowerCase().includes('land'));
   const isVisaPayment = (p: any) => p.category === 'visa' || ((!p.category || p.category === 'all') && (p.milestone || '').toLowerCase().includes('visa'));
@@ -538,12 +538,12 @@ export const recalculateOperation = asyncHandler(async (req: Request, res: Respo
   const compMultiplier = isBundleUnit ? 1 : unitMultiplier;
 
   const transportSelling = transports.reduce((s, t) => s + (t.sellingPrice || 0), 0);
-  const baseFlight = transportSelling > 0
+  const customOrPkgFlight = (operation as any).customPricing?.flightPrice !== undefined
+    ? Math.round(((operation as any).customPricing.flightPrice || 0) * compMultiplier)
+    : ((pkg?.flightPrice || 0) * unitMultiplier);
+  const computedFlight = transportSelling > 0
     ? transportSelling
-    : ((operation as any).customPricing?.flightPrice !== undefined
-        ? Math.round(((operation as any).customPricing.flightPrice || 0) * compMultiplier)
-        : ((pkg?.flightPrice || 0) * unitMultiplier));
-  const computedFlight = Math.max(baseFlight, flightMilestonesTotal);
+    : (customOrPkgFlight > 0 ? customOrPkgFlight : flightMilestonesTotal);
 
   const hotelSelling = accommodations.reduce((s, a) => s + (a.sellingPrice || 0), 0);
   const baseHotel = hotelSelling > 0
