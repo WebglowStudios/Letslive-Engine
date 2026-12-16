@@ -54,6 +54,14 @@ export interface IOperation extends Document {
   status: 'planning' | 'booked' | 'vendor-confirmed' | 'in-progress' | 'completed' | 'cancelled';
   voucherGenerated: boolean;
   taxInvoice?: Record<string, any>;
+  advanceAllotments?: {
+    flight?: number;
+    hotel?: number;
+    land?: number;
+    visa?: number;
+    insurance?: number;
+    misc?: number;
+  };
   notes: string;
   createdAt: Date;
   updatedAt: Date;
@@ -125,6 +133,14 @@ export interface IOperation extends Document {
     },
     voucherGenerated: { type: Boolean, default: false },
     taxInvoice: { type: Schema.Types.Mixed },
+    advanceAllotments: {
+      flight: { type: Number, default: 0 },
+      hotel: { type: Number, default: 0 },
+      land: { type: Number, default: 0 },
+      visa: { type: Number, default: 0 },
+      insurance: { type: Number, default: 0 },
+      misc: { type: Number, default: 0 },
+    },
     notes: { type: String, default: '' },
   },
   { timestamps: true }

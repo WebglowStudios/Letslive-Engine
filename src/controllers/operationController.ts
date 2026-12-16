@@ -1383,58 +1383,32 @@ export const allotCustomerPaymentAdvance = asyncHandler(async (req: Request, res
 
   const payments = await CustomerPayment.find({ operation: operationId }).sort({ createdAt: 1 });
 
-  // If user requests a reset back to single general advance pool
+  // Non-destructive allotment: NEVER delete, merge, shrink, or overwrite actual CustomerPayment cards
+  // so Operations payment records stay 100% faithful to the user's real payments / Booking payment history.
   if (resetToPool) {
-    const categorizedPaidPayments = payments.filter(p => p.category && p.category !== 'all');
-    if (categorizedPaidPayments.length === 0) {
-      return res.status(200).json({ status: 'success', message: 'No categorized payments to reset' });
-    }
-
-    const totalToPool = categorizedPaidPayments.reduce((s, p) => s + (p.paidAmount || p.amount || 0), 0);
-    const booking = categorizedPaidPayments[0]?.booking || operation.bookings?.[0] || operation.booking;
-    const mode = categorizedPaidPayments[0]?.paymentMode || 'Advance';
-    const txnId = categorizedPaidPayments.map(p => p.transactionId).filter(Boolean).join(', ');
-
-    // Delete the categorized advance payments
-    const idsToDelete = categorizedPaidPayments.map(p => p._id);
-    await CustomerPayment.deleteMany({ _id: { $in: idsToDelete } });
-
-    // Look for existing unassigned / general payment
-    const existingGeneral = await CustomerPayment.findOne({
-      operation: operationId,
-      $or: [{ category: 'all' }, { category: { $exists: false } }, { category: null }]
+    operation.advanceAllotments = {
+      flight: 0,
+      hotel: 0,
+      land: 0,
+      visa: 0,
+      insurance: 0,
+      misc: 0,
+    };
+    operation.markModified('advanceAllotments');
+    await operation.save();
+    return res.status(200).json({
+      status: 'success',
+      data: payments,
+      advanceAllotments: operation.advanceAllotments,
+      message: 'Component advance allotments reset. Customer payment cards remain intact.',
     });
-
-    if (existingGeneral) {
-      existingGeneral.amount = (existingGeneral.amount || 0) + totalToPool;
-      existingGeneral.paidAmount = (existingGeneral.paidAmount || 0) + totalToPool;
-      existingGeneral.status = 'paid';
-      await existingGeneral.save();
-    } else {
-      await CustomerPayment.create({
-        operation: operationId,
-        booking,
-        milestone: 'General Advance (Consolidated Pool)',
-        category: 'all',
-        amount: totalToPool,
-        paidAmount: totalToPool,
-        status: 'paid',
-        paymentMode: mode,
-        transactionId: txnId,
-        paidDate: new Date(),
-        dueDate: new Date(),
-      });
-    }
-
-    const updated = await CustomerPayment.find({ operation: operationId }).sort({ createdAt: 1 });
-    return res.status(200).json({ status: 'success', data: updated });
   }
 
   if (!Array.isArray(allocations) || allocations.length === 0) {
     throw new AppError('Please provide allocations array', 400);
   }
 
-  // Find unassigned / general advance payments
+  // Validate against unassigned / general advance payments without mutating them
   const unassignedPayments = payments.filter(p => !p.category || p.category === 'all');
   const availablePaid = unassignedPayments.reduce((s, p) => s + (p.paidAmount || (p.status === 'paid' ? p.amount : 0)), 0);
   const availableAmount = unassignedPayments.reduce((s, p) => s + (p.amount || 0), 0);
@@ -1443,13 +1417,13 @@ export const allotCustomerPaymentAdvance = asyncHandler(async (req: Request, res
     throw new AppError('No unassigned advance available in pool to allot.', 400);
   }
 
+  const allowedCategories = new Set(['flight', 'hotel', 'land', 'visa', 'insurance', 'misc']);
   const validAllocations = allocations
     .map((a: any) => ({
-      category: a.category,
+      category: String(a.category || ''),
       amount: Math.round(Number(a.amount) || 0),
-      milestone: a.milestone || '',
     }))
-    .filter((a: any) => a.amount > 0);
+    .filter((a: any) => allowedCategories.has(a.category) && a.amount > 0);
 
   const totalRequested = validAllocations.reduce((s: number, a: any) => s + a.amount, 0);
   const maxPool = Math.max(availablePaid, availableAmount);
@@ -1462,70 +1436,27 @@ export const allotCustomerPaymentAdvance = asyncHandler(async (req: Request, res
     throw new AppError(`Total allocated (₹${totalRequested.toLocaleString('en-IN')}) cannot exceed available advance pool (₹${maxPool.toLocaleString('en-IN')}).`, 400);
   }
 
-  const sampleBooking = unassignedPayments[0]?.booking || operation.bookings?.[0] || operation.booking;
-  const sampleMode = unassignedPayments[0]?.paymentMode || 'Advance';
-  const sampleTxn = unassignedPayments[0]?.transactionId || '';
-  const samplePaidDate = unassignedPayments[0]?.paidDate || new Date();
-  const sampleDueDate = unassignedPayments[0]?.dueDate || new Date();
-
-  let flightOrTrainLabel = 'Flights / Trains / Bus Payment';
-  if (validAllocations.some((a: any) => a.category === 'flight')) {
-    const opTransports = await OperationTransport.find({ operation: operationId }).select('type').lean();
-    if (opTransports.length > 0 && opTransports.every((t: any) => t.type === 'train')) {
-      flightOrTrainLabel = 'Train Ticket Payment';
-    } else if (opTransports.length > 0 && opTransports.every((t: any) => t.type === 'bus')) {
-      flightOrTrainLabel = 'Intercity Bus Ticket Payment';
-    } else if (opTransports.length > 0 && opTransports.every((t: any) => t.type === 'flight')) {
-      flightOrTrainLabel = 'Flight Ticket Payment';
-    }
-  }
-
-  const categoryNames: Record<string, string> = {
-    flight: flightOrTrainLabel,
-    hotel: 'Hotel & Stay Payment',
-    land: 'Land Package & Activities Payment',
-    visa: 'Visa Fees Payment',
-    insurance: 'Travel Insurance Payment',
-    misc: 'Misc Charges Payment',
+  const nextAllotments = {
+    flight: 0,
+    hotel: 0,
+    land: 0,
+    visa: 0,
+    insurance: 0,
+    misc: 0,
   };
-
   for (const a of validAllocations) {
-    await CustomerPayment.create({
-      operation: operationId,
-      booking: sampleBooking,
-      milestone: a.milestone || `${categoryNames[a.category] || 'Service Payment'} (Advance Allotment)`,
-      category: a.category,
-      amount: a.amount,
-      paidAmount: a.amount,
-      status: 'paid',
-      paymentMode: sampleMode,
-      transactionId: sampleTxn,
-      paidDate: samplePaidDate,
-      dueDate: sampleDueDate,
-      remarks: 'Allotted from General Advance Pool',
-    });
+    (nextAllotments as Record<string, number>)[a.category] += a.amount;
   }
 
-  // Deduct allocated amounts from existing unassigned payments
-  let toDeduct = totalRequested;
-  for (const p of unassignedPayments) {
-    if (toDeduct <= 0) break;
-    const currentVal = (p.paidAmount || (p.status === 'paid' ? p.amount : 0));
-    const deductAmt = Math.min(currentVal, toDeduct);
+  operation.advanceAllotments = nextAllotments;
+  operation.markModified('advanceAllotments');
+  await operation.save();
 
-    p.paidAmount = Math.max(0, (p.paidAmount || 0) - deductAmt);
-    p.amount = Math.max(0, (p.amount || 0) - deductAmt);
-    toDeduct -= deductAmt;
-
-    if (p.amount <= 0 && p.paidAmount <= 0) {
-      await CustomerPayment.findByIdAndDelete(p._id);
-    } else {
-      await p.save();
-    }
-  }
-
-  const updatedPayments = await CustomerPayment.find({ operation: operationId }).sort({ createdAt: 1 });
-  res.status(200).json({ status: 'success', data: updatedPayments });
+  res.status(200).json({
+    status: 'success',
+    data: payments,
+    advanceAllotments: operation.advanceAllotments,
+  });
 });
 export const updateCustomerPayment = asyncHandler(async (req: Request, res: Response) => {
   const payment = await CustomerPayment.findById(req.params.paymentId);
