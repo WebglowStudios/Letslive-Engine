@@ -188,14 +188,19 @@ export const processApproval = asyncHandler(async (req: Request, res: Response) 
 
     if (action === 'approve') {
       payment.financeStatus = 'approved';
-      const newlyPaid = payment.financeDetails?.paidAmount || payment.amount;
+      const newlyPaid = payment.financeDetails?.paidAmount ?? payment.amount;
       difference = newlyPaid - (payment.paidAmount || 0);
 
       payment.paidAmount = newlyPaid;
       payment.paymentMode = payment.financeDetails?.mode || payment.paymentMode;
       payment.transactionId = payment.financeDetails?.transactionId || payment.transactionId;
       payment.paidDate = new Date();
-      payment.status = payment.paidAmount >= payment.amount ? 'paid' : 'partial';
+      payment.status =
+        payment.amount > 0 && payment.paidAmount >= payment.amount
+          ? 'paid'
+          : payment.paidAmount > 0
+            ? 'partial'
+            : 'upcoming';
       
       // Clear financeDetails payload after successful approval
       payment.financeDetails = undefined;

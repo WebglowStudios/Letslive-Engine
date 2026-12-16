@@ -236,13 +236,13 @@ export const getOperations = asyncHandler(async (req: Request, res: Response) =>
 export const getOperationById = asyncHandler(async (req: Request, res: Response) => {
   const operation = await Operation.findById(req.params.id).populate({
     path: 'bookings',
-    select: 'bookingId brand totalAmount paidAmount paymentStatus travellersDetails primaryTraveller travellers dateChangeHistory package selectedHotelOptions hotelUpgradeTotal',
+    select: 'bookingId brand totalAmount paidAmount paymentStatus paymentHistory travellersDetails primaryTraveller travellers dateChangeHistory package selectedHotelOptions hotelUpgradeTotal',
     populate: [
       { path: 'package', select: 'name slug isCustom description itinerary inclusions exclusions priceUnit adultCount childCount isInternational visaIncluded flightsIncluded trainsIncluded hideTrainInfo mergeHotelAndActivity flightPrice landCost hotelPrice activityPrice transferPrice activityAndTransportPrice extraMealsIncluded extraMealsCount extraMealsPrice visaPrice trainPrice cruiseIncluded cruisePrice flights stays' }
     ]
   }).populate({
     path: 'booking',
-    select: 'bookingId brand totalAmount paidAmount paymentStatus travellersDetails primaryTraveller travellers dateChangeHistory package selectedHotelOptions hotelUpgradeTotal taxInvoice',
+    select: 'bookingId brand totalAmount paidAmount paymentStatus paymentHistory travellersDetails primaryTraveller travellers dateChangeHistory package selectedHotelOptions hotelUpgradeTotal taxInvoice',
     populate: [
       { path: 'package', select: 'name slug isCustom description itinerary inclusions exclusions priceUnit adultCount childCount isInternational visaIncluded flightsIncluded trainsIncluded hideTrainInfo mergeHotelAndActivity flightPrice landCost hotelPrice activityPrice transferPrice activityAndTransportPrice extraMealsIncluded extraMealsCount extraMealsPrice visaPrice trainPrice cruiseIncluded cruisePrice flights stays' }
     ]
