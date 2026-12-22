@@ -2305,6 +2305,12 @@ export const createMicroOperation = asyncHandler(async (req: Request, res: Respo
     customerGstin = '',
     billingAddress = '',
     notes = '',
+    heroImage = '',
+    galleryImages = [],
+    highlights = [],
+    inclusions = [],
+    exclusions = [],
+    policies = [],
     sourceEnquiryId,
     quotationOptions,
   } = req.body;
@@ -2421,6 +2427,12 @@ export const createMicroOperation = asyncHandler(async (req: Request, res: Respo
       invoiceDate: new Date().toISOString().split('T')[0],
       travellers: cleanTravellers,
       quotationOptions: Array.isArray(quotationOptions) ? quotationOptions : undefined,
+      ...(heroImage ? { heroImage } : {}),
+      ...(Array.isArray(galleryImages) && galleryImages.length > 0 ? { galleryImages } : {}),
+      ...(Array.isArray(highlights) && highlights.length > 0 ? { highlights } : {}),
+      ...(Array.isArray(inclusions) && inclusions.length > 0 ? { inclusions } : {}),
+      ...(Array.isArray(exclusions) && exclusions.length > 0 ? { exclusions } : {}),
+      ...(Array.isArray(policies) && policies.length > 0 ? { policies } : {}),
     },
   });
 
@@ -2569,6 +2581,12 @@ export const updateMicroOperation = asyncHandler(async (req: Request, res: Respo
     customerGstin = '',
     billingAddress = '',
     notes = '',
+    heroImage,
+    galleryImages,
+    highlights,
+    inclusions,
+    exclusions,
+    policies,
   } = req.body;
 
   if (!Array.isArray(services) || services.length === 0) {
@@ -2701,6 +2719,12 @@ export const updateMicroOperation = asyncHandler(async (req: Request, res: Respo
     ...(placeOfSupply ? { placeOfSupply } : {}),
     ...(customerGstin ? { customerGstin: String(customerGstin).trim().toUpperCase() } : {}),
     ...(billingAddress ? { billingAddress: String(billingAddress).trim() } : {}),
+    ...(heroImage !== undefined ? { heroImage } : {}),
+    ...(Array.isArray(galleryImages) ? { galleryImages } : {}),
+    ...(Array.isArray(highlights) ? { highlights } : {}),
+    ...(Array.isArray(inclusions) ? { inclusions } : {}),
+    ...(Array.isArray(exclusions) ? { exclusions } : {}),
+    ...(Array.isArray(policies) ? { policies } : {}),
     travellers: cleanTravellers,
   };
   await operation.save();
