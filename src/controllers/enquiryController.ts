@@ -17,6 +17,7 @@ import Package from '../models/Package.js';
 
 import { logActivity } from '../utils/logActivity.js';
 import ActivityLog from '../models/ActivityLog.js';
+import Operation from '../models/Operation.js';
 
 // Auto-determine priority based on enquiry type
 function determinePriority(type: string, travelDate?: Date): string {
@@ -199,6 +200,7 @@ export const manualCreateEnquiry = asyncHandler(async (req: Request, res: Respon
     packageName, destination, travelDate, travellerCount, budget,
     adultCount, childCount, infantCount,
     tags, channel, assignedTo, priority: manualPriority, departureId,
+    enquiryCategory, microServices,
   } = req.body;
 
   if (!firstName || !email || !phone) {
@@ -322,6 +324,8 @@ export const manualCreateEnquiry = asyncHandler(async (req: Request, res: Respon
         budget,
         departureId,
         tags: tags || [],
+        enquiryCategory: enquiryCategory === 'micro' ? 'micro' : 'package',
+        microServices: Array.isArray(microServices) ? microServices : [],
         channel: channel || 'phone',
         source: (['whatsapp', 'website', 'instagram', 'google', 'referral', 'walk-in', 'other'].includes(channel))
           ? channel
@@ -452,6 +456,15 @@ export const getMyEnquiries = asyncHandler(async (req: Request, res: Response) =
 
   if (req.query.brand && req.query.brand !== 'all') {
     filter.brand = req.query.brand;
+  }
+
+  if (req.query.category === 'micro') {
+    filter.enquiryCategory = 'micro';
+  } else if (req.query.category === 'package') {
+    filter.$or = [{ enquiryCategory: 'package' }, { enquiryCategory: { $exists: false } }, { enquiryCategory: null }];
+  }
+  if (req.query.microService && req.query.microService !== 'all') {
+    filter.microServices = String(req.query.microService);
   }
 
   const isExplicitClosedOnly = req.query.status === 'closed';
@@ -619,16 +632,35 @@ export const getAllEnquiries = asyncHandler(async (req: Request, res: Response) 
   if (req.query.travellerCount) filter.travellerCount = parseInt(req.query.travellerCount as string);
   if (req.query.brand && req.query.brand !== 'all') filter.brand = req.query.brand;
 
-  // Text search across name, email, phone, packageName
+  const extraAnd: Record<string, unknown>[] = [];
+  if (req.query.category === 'micro') {
+    filter.enquiryCategory = 'micro';
+  } else if (req.query.category === 'package') {
+    extraAnd.push({ $or: [{ enquiryCategory: 'package' }, { enquiryCategory: { $exists: false } }, { enquiryCategory: null }] });
+  }
+  if (req.query.microService && req.query.microService !== 'all') {
+    filter.microServices = String(req.query.microService);
+  }
+
+  // Text search across name, email, phone, packageName, enquiryId
   if (req.query.search) {
     const s = req.query.search as string;
-    filter.$or = [
-      { firstName: new RegExp(s, 'i') },
-      { lastName: new RegExp(s, 'i') },
-      { email: new RegExp(s, 'i') },
-      { phone: new RegExp(s, 'i') },
-      { packageName: new RegExp(s, 'i') },
-    ];
+    extraAnd.push({
+      $or: [
+        { firstName: new RegExp(s, 'i') },
+        { lastName: new RegExp(s, 'i') },
+        { email: new RegExp(s, 'i') },
+        { phone: new RegExp(s, 'i') },
+        { packageName: new RegExp(s, 'i') },
+        { enquiryId: new RegExp(s, 'i') },
+        { unifiedBookingId: new RegExp(s, 'i') },
+      ],
+    });
+  }
+  if (extraAnd.length === 1) {
+    Object.assign(filter, extraAnd[0]);
+  } else if (extraAnd.length > 1) {
+    filter.$and = extraAnd;
   }
 
   // Lead Age / Freshness filter (stackable with employee & status)
@@ -797,11 +829,15 @@ export const getEnquiryById = asyncHandler(async (req: Request, res: Response) =
     }
   }
 
-  // Fetch all packages linked to this enquiry (newest first) and past activity logs
-  const [linkedItineraries, activityLogs] = await Promise.all([
+  // Fetch all packages & micro operations linked to this enquiry (newest first) and past activity logs
+  const [linkedItineraries, linkedMicroOperations, activityLogs] = await Promise.all([
     Package.find({ enquiryId: enquiry._id })
       .select('_id name slug price isInternational duration destination customDestinationText createdAt')
       .populate('destination', 'name')
+      .sort({ createdAt: -1 })
+      .lean(),
+    Operation.find({ enquiry: enquiry._id, operationCategory: 'micro' })
+      .select('_id operationId destination travelDates sellingPrice status microServiceTypes microMeta publicToken createdAt')
       .sort({ createdAt: -1 })
       .lean(),
     ActivityLog.find({ entity: 'enquiry', entityId: String(enquiry._id) })
@@ -846,6 +882,7 @@ export const getEnquiryById = asyncHandler(async (req: Request, res: Response) =
       ...enquiry.toJSON(),
       packageName: (linkedItineraries && linkedItineraries.length > 0) ? (linkedItineraries[0] as any).name : enquiry.packageName,
       linkedItineraries,
+      linkedMicroOperations,
       activityLogs,
     },
   });

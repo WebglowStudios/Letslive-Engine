@@ -43,6 +43,15 @@ export interface IOperationActivity extends Document {
   groupId?: mongoose.Types.ObjectId;
   isGroupMaster?: boolean;
   linkedBooking?: mongoose.Types.ObjectId;
+  hsnSac?: string;
+  qty?: number;
+  qtyUnit?: string;
+  gstRate?: number;
+  taxMode?: 'inclusive' | 'exclusive' | 'none';
+  logoUrl?: string;
+  optionGroup?: string;
+  referenceCode?: string;
+  details?: Record<string, any>;
   transfers: IActivityTransfer[];
   createdAt: Date;
   updatedAt: Date;
@@ -94,6 +103,15 @@ const operationActivitySchema = new Schema<IOperationActivity>(
     groupId: { type: mongoose.Schema.Types.ObjectId, ref: 'OperationActivity' },
     isGroupMaster: { type: Boolean, default: false },
     linkedBooking: { type: mongoose.Schema.Types.ObjectId, ref: 'Booking' },
+    hsnSac: { type: String, default: '' },
+    qty: { type: Number, default: 1 },
+    qtyUnit: { type: String, default: 'Pax' },
+    gstRate: { type: Number, default: 0 },
+    taxMode: { type: String, enum: ['inclusive', 'exclusive', 'none'], default: 'none' },
+    logoUrl: { type: String, default: '' },
+    optionGroup: { type: String, default: '' },
+    referenceCode: { type: String, default: '' },
+    details: { type: Schema.Types.Mixed },
     transfers: { type: [activityTransferSchema], default: [] },
   },
   { timestamps: true }

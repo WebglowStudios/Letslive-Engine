@@ -23,6 +23,14 @@ export interface IOperationAccommodation extends Document {
   groupId?: mongoose.Types.ObjectId;
   isGroupMaster?: boolean;
   linkedBooking?: mongoose.Types.ObjectId;
+  hsnSac?: string;
+  qty?: number;
+  qtyUnit?: string;
+  gstRate?: number;
+  taxMode?: 'inclusive' | 'exclusive' | 'none';
+  logoUrl?: string;
+  optionGroup?: string;
+  details?: Record<string, any>;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -51,6 +59,14 @@ const schema = new Schema<IOperationAccommodation>(
     groupId: { type: mongoose.Schema.Types.ObjectId, ref: 'OperationAccommodation' },
     isGroupMaster: { type: Boolean, default: false },
     linkedBooking: { type: mongoose.Schema.Types.ObjectId, ref: 'Booking' },
+    hsnSac: { type: String, default: '' },
+    qty: { type: Number, default: 1 },
+    qtyUnit: { type: String, default: 'Night' },
+    gstRate: { type: Number, default: 0 },
+    taxMode: { type: String, enum: ['inclusive', 'exclusive', 'none'], default: 'none' },
+    logoUrl: { type: String, default: '' },
+    optionGroup: { type: String, default: '' },
+    details: { type: Schema.Types.Mixed },
   },
   { timestamps: true }
 );

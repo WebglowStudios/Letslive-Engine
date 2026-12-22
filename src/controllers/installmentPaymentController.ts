@@ -13,14 +13,29 @@ import { env } from '../config/env.js';
 // Public endpoint for the frontend to fetch payment details
 // ─────────────────────────────────────────────────────────────────────────────
 export const getInstallmentDetails = asyncHandler(async (req: Request, res: Response) => {
-  const payment = await CustomerPayment.findById(req.params.paymentId).populate('operation');
+  const payment = await CustomerPayment.findById(req.params.paymentId).populate({
+    path: 'operation',
+    populate: { path: 'package', select: 'name' },
+  });
   if (!payment) throw new AppError('Payment not found', 404);
 
   const op = payment.operation as unknown as {
     _id: string;
-    packageName: string;
-    customer: { name: string; email: string; phone: string };
+    operationId?: string;
+    packageName?: string;
+    destination?: string;
+    package?: { name?: string };
+    microMeta?: { title?: string };
+    customer?: { name: string; email: string; phone: string };
   };
+
+  const resolvedPackageName =
+    op?.microMeta?.title ||
+    op?.packageName ||
+    op?.package?.name ||
+    op?.destination ||
+    op?.operationId ||
+    'Travel Booking';
 
   const amountDue = payment.amount - payment.paidAmount;
 
@@ -32,10 +47,10 @@ export const getInstallmentDetails = asyncHandler(async (req: Request, res: Resp
       amountDue: amountDue > 0 ? amountDue : 0,
       totalAmount: payment.amount,
       status: payment.status,
-      packageName: op.packageName,
-      customerName: op.customer?.name,
-      customerEmail: op.customer?.email,
-      customerPhone: op.customer?.phone,
+      packageName: resolvedPackageName,
+      customerName: op?.customer?.name,
+      customerEmail: op?.customer?.email,
+      customerPhone: op?.customer?.phone,
       keyId: env.RAZORPAY_KEY_ID,
     },
   });

@@ -234,6 +234,33 @@ export const processApproval = asyncHandler(async (req: Request, res: Response) 
           await booking.save();
         }
       }
+      if (action === 'approve' && op.operationCategory === 'micro' && op.enquiry) {
+        const staffName = req.user ? `${req.user.firstName} ${req.user.lastName}` : 'Finance';
+        await Enquiry.findByIdAndUpdate(op.enquiry, {
+          status: 'converted',
+          conversionValue: op.sellingPrice,
+          unifiedBookingId: op.operationId,
+          $push: {
+            notes: {
+              text: `Finance approved offline payment of ₹${payment.paidAmount.toLocaleString('en-IN')} for Micro Booking #${op.operationId}.`,
+              date: new Date(),
+              by: req.user!._id,
+            },
+            timeline: {
+              type: 'converted',
+              title: `Micro Booking #${op.operationId} Payment Approved`,
+              description: `Finance approved payment of ₹${payment.paidAmount.toLocaleString('en-IN')}.`,
+              by: req.user!._id,
+              byName: staffName,
+              date: new Date(),
+              meta: { operationId: op._id, operationCode: op.operationId, paidAmount: payment.paidAmount },
+            },
+          },
+        });
+      }
+      if (action === 'approve' && op.operationCategory === 'micro' && op.status === 'planning') {
+        op.status = 'booked';
+      }
       await op.save();
     }
 

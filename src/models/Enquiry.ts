@@ -96,6 +96,8 @@ export interface IEnquiry extends Document {
   infantCount?: number;                        // Infant count
   budget?: number;                             // Customer's stated budget
   tags: string[];                              // Free-form: 'honeymoon', 'family', etc.
+  enquiryCategory?: 'package' | 'micro';       // Tour Package vs Micro Booking (flight/hotel/train/activity/cab)
+  microServices?: string[];                    // Requested micro services e.g. ['flight', 'hotel']
   channel?: string;                            // Lead acquisition channel
   brand?: 'letslivetours';
   callLog: ICallLog[];                         // Per-call attempt records
@@ -206,6 +208,8 @@ const enquirySchema = new Schema<IEnquiry>(
     infantCount: { type: Number },
     budget: { type: Number },
     tags: [{ type: String }],
+    enquiryCategory: { type: String, enum: ['package', 'micro'], default: 'package', index: true },
+    microServices: [{ type: String }],
     channel: {
       type: String,
       enum: ['instagram', 'facebook', 'google', 'referral', 'repeat', 'walk-in', 'website', 'whatsapp', 'phone', 'other'],

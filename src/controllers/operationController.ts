@@ -1,8 +1,10 @@
 import { Request, Response } from 'express';
+import crypto from 'crypto';
 import Operation from '../models/Operation.js';
 import Booking from '../models/Booking.js';
 import Package from '../models/Package.js';
 import User from '../models/User.js';
+import Enquiry from '../models/Enquiry.js';
 import OperationTransport from '../models/OperationTransport.js';
 import OperationAccommodation from '../models/OperationAccommodation.js';
 import OperationActivity from '../models/OperationActivity.js';
@@ -49,13 +51,49 @@ export const getOperations = asyncHandler(async (req: Request, res: Response) =>
   const limit = parseInt(req.query.limit as string) || 20;
   const skip = (page - 1) * limit;
   const filter: Record<string, unknown> = {};
+  const extraAnd: Record<string, unknown>[] = [];
   if (req.query.status) filter.status = req.query.status;
   if (req.query.assignedTo) filter.assignedTo = req.query.assignedTo;
   if (req.query.salesperson) filter.salesperson = req.query.salesperson;
   if (req.query.destination) filter.destination = new RegExp(req.query.destination as string, 'i');
   if (req.query.incentiveStatus === 'pending') {
     filter.status = 'completed';
-    filter.$or = [{ incentiveAmount: { $exists: false } }, { incentiveAmount: null }];
+    extraAnd.push({ $or: [{ incentiveAmount: { $exists: false } }, { incentiveAmount: null }] });
+  }
+  if (req.query.category === 'micro') {
+    filter.operationCategory = 'micro';
+  } else if (req.query.category === 'package') {
+    extraAnd.push({ $or: [{ operationCategory: 'package' }, { operationCategory: { $exists: false } }, { operationCategory: null }] });
+  }
+  if (req.query.serviceType && req.query.serviceType !== 'all') {
+    const svc = String(req.query.serviceType).toLowerCase();
+    if (svc === 'combo') {
+      filter.operationCategory = 'micro';
+      filter['microServiceTypes.1'] = { $exists: true };
+    } else {
+      filter.microServiceTypes = svc;
+    }
+  }
+  if (req.query.search) {
+    const s = String(req.query.search).trim();
+    if (s) {
+      const rx = new RegExp(s, 'i');
+      extraAnd.push({
+        $or: [
+          { operationId: rx },
+          { destination: rx },
+          { 'customer.name': rx },
+          { 'customer.email': rx },
+          { 'customer.phone': rx },
+          { 'microMeta.title': rx },
+        ],
+      });
+    }
+  }
+  if (extraAnd.length === 1) {
+    Object.assign(filter, extraAnd[0]);
+  } else if (extraAnd.length > 1) {
+    filter.$and = extraAnd;
   }
   if (req.user!.role === 'staff' || req.user!.role === 'ops-staff') {
     filter.assignedTo = req.user!._id;
@@ -2065,4 +2103,492 @@ export const addOperationPassenger = asyncHandler(async (req: Request, res: Resp
   } else {
     throw new AppError('Invalid mode. Must be existing or new', 400);
   }
+});
+
+// ─── MICRO BOOKINGS & QUOTATIONS (UNIFIED POST-SALES) ───
+
+async function getNextMicroOperationId(): Promise<string> {
+  const year = new Date().getFullYear();
+  const existing = await Operation.find({
+    operationId: { $regex: `^MB-${year}-\\d{4,}$` },
+  })
+    .select('operationId')
+    .lean();
+
+  let maxNum = 106; // Start sequentially from MB-YYYY-0107
+  for (const doc of existing) {
+    const parts = String(doc.operationId || '').split('-');
+    const num = parseInt(parts[2] || '', 10);
+    if (!isNaN(num) && num > maxNum) maxNum = num;
+  }
+
+  let nextNum = maxNum + 1;
+  let candidate = `MB-${year}-${String(nextNum).padStart(4, '0')}`;
+  while (await Operation.exists({ operationId: candidate })) {
+    nextNum++;
+    candidate = `MB-${year}-${String(nextNum).padStart(4, '0')}`;
+  }
+  return candidate;
+}
+
+export const createMicroOperation = asyncHandler(async (req: Request, res: Response) => {
+  const {
+    bookingMode = 'booking',
+    bookingTitle = '',
+    guestName,
+    guestPhone = '',
+    guestEmail = '',
+    travellers = [],
+    services = [],
+    salespersonId,
+    opsAssigneeId,
+    paymentMode = 'Razorpay Link',
+    initialPaid = 0,
+    placeOfSupply = 'Maharashtra (27)',
+    customerGstin = '',
+    billingAddress = '',
+    notes = '',
+    sourceEnquiryId,
+    quotationOptions,
+  } = req.body;
+
+  if (!Array.isArray(services) || services.length === 0) {
+    throw new AppError('Please add at least one service to create a micro booking/quote', 400);
+  }
+
+  const cleanTravellers = (Array.isArray(travellers) && travellers.length > 0
+    ? travellers
+    : [{ name: guestName || 'Lead Guest', type: 'adult', phone: guestPhone }]
+  ).map((t: any, idx: number) => ({
+    name: String(t.name || '').trim() || (idx === 0 ? (guestName || 'Lead Guest') : `Guest ${idx + 1}`),
+    type: (['adult', 'child', 'infant'].includes(String(t.type)) ? t.type : 'adult') as 'adult' | 'child' | 'infant',
+    age: t.age !== undefined && t.age !== '' && !isNaN(Number(t.age)) ? Number(t.age) : undefined,
+    phone: idx === 0 ? (guestPhone || t.phone || '') : (t.phone || ''),
+    passportNumber: t.idNumber || t.passportNumber || undefined,
+  }));
+
+  const resolvedAdults = Math.max(1, cleanTravellers.filter((t: any) => t.type !== 'child' && t.type !== 'infant').length);
+  const resolvedChildren = cleanTravellers.filter((t: any) => t.type === 'child').length;
+  const paxCount = Math.max(1, cleanTravellers.length);
+  const leadName = String(guestName || cleanTravellers[0]?.name || 'Guest').trim();
+
+  const resolvedSalespersonId = salespersonId || req.user?._id;
+  await validateOperationAssignees(opsAssigneeId || undefined, resolvedSalespersonId || undefined);
+
+  const uniqueServiceTypes = Array.from(
+    new Set(
+      services
+        .map((s: any) => String(s.serviceType || '').toLowerCase())
+        .filter((t: string) => ['flight', 'hotel', 'train', 'activity', 'cab'].includes(t))
+    )
+  );
+
+  const firstSvc = services[0] || {};
+  const firstDate = firstSvc.serviceDate ? new Date(firstSvc.serviceDate) : new Date();
+  const lastDateRaw = services
+    .map((s: any) => (s.details?.checkOut || s.serviceDate ? new Date(s.details?.checkOut || s.serviceDate) : firstDate))
+    .sort((a: Date, b: Date) => b.getTime() - a.getTime())[0];
+
+  const totalSelling = services.reduce((sum: number, s: any) => sum + (Number(s.sellingPrice) || 0), 0);
+  const totalVendorCost = services.reduce((sum: number, s: any) => sum + (Number(s.vendorCost) || 0), 0);
+
+  const serviceLabels: Record<string, string> = {
+    flight: 'Flight',
+    hotel: 'Hotel',
+    train: 'Train',
+    activity: 'Activity',
+    cab: 'Transport',
+  };
+  const resolvedTitle =
+    String(bookingTitle || '').trim() ||
+    (uniqueServiceTypes.length > 1
+      ? `${uniqueServiceTypes.map((t) => serviceLabels[t] || t).join(' + ')} (${paxCount} Guests)`
+      : String(firstSvc.title || `${serviceLabels[firstSvc.serviceType] || 'Micro'} Service`));
+
+  const resolvedDestination =
+    String(firstSvc.details?.city || firstSvc.details?.to || firstSvc.details?.drop || resolvedTitle).trim();
+
+  const operationId = await getNextMicroOperationId();
+  const publicToken = crypto.randomBytes(16).toString('hex');
+
+  const isQuote = bookingMode === 'quote';
+  const paidNum = Math.min(totalSelling, Math.max(0, Number(initialPaid) || 0));
+  const isManualPayment = paymentMode !== 'Razorpay Link';
+
+  const operation = await Operation.create({
+    operationId,
+    operationCategory: 'micro',
+    microServiceTypes: uniqueServiceTypes,
+    publicToken,
+    enquiry: sourceEnquiryId || undefined,
+    priceUnit: 'group',
+    customer: {
+      name: leadName,
+      email: String(guestEmail || '').trim(),
+      phone: String(guestPhone || '').trim(),
+      pax: paxCount,
+      adults: resolvedAdults,
+      children: resolvedChildren,
+    },
+    customers: [
+      {
+        name: leadName,
+        email: String(guestEmail || '').trim(),
+        phone: String(guestPhone || '').trim(),
+        pax: paxCount,
+        adults: resolvedAdults,
+        children: resolvedChildren,
+      },
+    ],
+    destination: resolvedDestination,
+    travelDates: {
+      start: isNaN(firstDate.getTime()) ? new Date() : firstDate,
+      end: isNaN(lastDateRaw?.getTime()) ? firstDate : lastDateRaw,
+    },
+    assignedTo: opsAssigneeId || undefined,
+    salesperson: resolvedSalespersonId || undefined,
+    sellingPrice: totalSelling,
+    totalVendorCost,
+    grossProfit: totalSelling - totalVendorCost,
+    profitPercentage: totalSelling > 0 ? Math.round(((totalSelling - totalVendorCost) / totalSelling) * 100) : 0,
+    status: isQuote ? 'planning' : (paidNum > 0 && !isManualPayment ? 'booked' : 'planning'),
+    notes: String(notes || '').trim(),
+    microMeta: {
+      title: resolvedTitle,
+      bookingMode,
+      isQuote,
+      placeOfSupply,
+      customerGstin: String(customerGstin || '').trim().toUpperCase() || undefined,
+      billingAddress: String(billingAddress || '').trim() || undefined,
+      invoiceNumber: `INV-${operationId.replace('MB-', '')}`,
+      invoiceDate: new Date().toISOString().split('T')[0],
+      travellers: cleanTravellers,
+      quotationOptions: Array.isArray(quotationOptions) ? quotationOptions : undefined,
+    },
+  });
+
+  const createdTransports: any[] = [];
+  const createdAccommodations: any[] = [];
+  const createdActivities: any[] = [];
+
+  for (const s of services) {
+    const stype = String(s.serviceType || 'flight').toLowerCase();
+    const details = s.details || {};
+    const vName = String(s.vendorName || '').trim() || 'Direct Vendor';
+    const vCost = Number(s.vendorCost) || 0;
+    const sPrice = Number(s.sellingPrice) || 0;
+    const refCode = String(s.referenceCode || details.pnr || details.confirmationNo || details.ticketCode || details.vehicleNumber || '').trim();
+    const commonMeta = {
+      hsnSac: String(s.hsnSac || '').trim(),
+      qty: Math.max(1, Number(s.qty) || paxCount),
+      qtyUnit: String(s.qtyUnit || 'Pax'),
+      gstRate: Number(s.gstRate) || 0,
+      taxMode: (['inclusive', 'exclusive', 'none'].includes(String(s.taxMode)) ? s.taxMode : 'none') as 'inclusive' | 'exclusive' | 'none',
+      logoUrl: String(s.logoUrl || '').trim(),
+      optionGroup: String(s.optionGroup || 'Primary Itinerary'),
+      details,
+    };
+
+    if (stype === 'flight' || stype === 'train' || stype === 'cab') {
+      const mappedType = stype === 'cab'
+        ? (String(details.transportMode || '').toLowerCase().includes('ferry')
+            ? 'ferry'
+            : String(details.transportMode || '').toLowerCase().includes('bus')
+              ? 'bus'
+              : 'road')
+        : stype;
+
+      const trDoc = await OperationTransport.create({
+        operation: operation._id,
+        type: mappedType,
+        title: String(s.title || resolvedTitle),
+        airline: details.airline || details.trainNameNo || details.operatorName || '',
+        flightNumber: details.flightNumber || details.coachSeat || '',
+        pnr: refCode,
+        vendorName: vName,
+        vendorCost: vCost,
+        sellingPrice: sPrice,
+        paymentStatus: 'pending',
+        referenceCode: refCode,
+        serviceDate: s.serviceDate ? new Date(s.serviceDate) : firstDate,
+        ...commonMeta,
+        legs: [
+          {
+            from: details.from || details.pickup || '',
+            to: details.to || details.drop || '',
+            date: s.serviceDate ? new Date(s.serviceDate) : firstDate,
+            tripDay: 'Day 1',
+            vehicleType: stype === 'flight' ? 'Flight' : stype === 'train' ? 'Train' : (details.vehicleType || details.transportMode || 'Cab'),
+            airline: details.airline || details.trainNameNo || details.operatorName || '',
+            flightNumber: details.flightNumber || '',
+            pnr: refCode,
+            departureTime: details.departureTime || details.pickupTime || '',
+            arrivalTime: details.arrivalTime || '',
+            driverName: details.driverName || '',
+            driverContact: details.driverContact || '',
+            vehicleNumber: details.vehicleNumber || '',
+            notes: details.inclusions || details.terminal || '',
+          },
+        ],
+      });
+      createdTransports.push(trDoc);
+      ensureVendorInDirectory({ vendorName: vName, type: inferVendorTypeFromTransport(mappedType) }).catch(console.error);
+    } else if (stype === 'hotel') {
+      const checkInDate = details.checkIn ? new Date(details.checkIn) : (s.serviceDate ? new Date(s.serviceDate) : firstDate);
+      const checkOutDate = details.checkOut
+        ? new Date(details.checkOut)
+        : new Date(checkInDate.getTime() + Math.max(1, Number(details.nights) || 1) * 24 * 60 * 60 * 1000);
+      const accDoc = await OperationAccommodation.create({
+        operation: operation._id,
+        type: 'hotel',
+        name: details.hotelName || String(s.title || 'Hotel Stay'),
+        area: details.city || details.area || '',
+        roomCategory: details.roomCategory || 'Standard Room',
+        mealPlan: details.mealPlan || 'CP',
+        checkIn: checkInDate,
+        checkOut: checkOutDate,
+        rooms: Math.max(1, Number(details.rooms) || 1),
+        confirmationNumber: refCode,
+        tripDay: 'Day 1',
+        vendorName: vName,
+        vendorCost: vCost,
+        sellingPrice: sPrice,
+        paymentStatus: 'pending',
+        ...commonMeta,
+      });
+      createdAccommodations.push(accDoc);
+      ensureVendorInDirectory({ vendorName: vName, type: 'hotel' }).catch(console.error);
+    } else {
+      const actDoc = await OperationActivity.create({
+        operation: operation._id,
+        title: details.activityName || String(s.title || 'Activity'),
+        description: details.inclusions || '',
+        date: s.serviceDate ? new Date(s.serviceDate) : firstDate,
+        duration: details.slotTime || details.duration || '',
+        tripDay: 'Day 1',
+        vendorName: vName,
+        vendorCost: vCost,
+        sellingPrice: sPrice,
+        paymentStatus: 'pending',
+        referenceCode: refCode,
+        ...commonMeta,
+      });
+      createdActivities.push(actDoc);
+      ensureVendorInDirectory({ vendorName: vName, type: 'activity' }).catch(console.error);
+    }
+  }
+
+  const createdPayments: any[] = [];
+  const clientWebsiteBase = process.env.CLIENT_URL || 'https://www.letslivetours.com';
+
+  if (paidNum > 0) {
+    if (isManualPayment) {
+      // Offline / manual initial payment routes through Finance Approval just like regular Bookings & Ops
+      const cp = await CustomerPayment.create({
+        operation: operation._id,
+        milestone: paidNum >= totalSelling ? 'Full Payment' : 'Advance Deposit',
+        category: uniqueServiceTypes.length === 1 && ['flight', 'train', 'cab'].includes(uniqueServiceTypes[0])
+          ? 'flight'
+          : uniqueServiceTypes.length === 1 && uniqueServiceTypes[0] === 'hotel'
+            ? 'hotel'
+            : 'all',
+        amount: paidNum,
+        paidAmount: 0,
+        status: 'upcoming',
+        financeStatus: 'pending_approval',
+        requestedBy: req.user?._id,
+        financeDetails: {
+          paidAmount: paidNum,
+          mode: paymentMode,
+          transactionId: String(req.body.transactionId || 'OFFLINE'),
+          remarks: `Micro Booking ${operationId} offline payment — awaiting finance approval`,
+          requestedBy: req.user?._id,
+        },
+        dueDate: new Date(),
+      });
+      createdPayments.push(cp);
+      if (totalSelling > paidNum) {
+        const remCp = await CustomerPayment.create({
+          operation: operation._id,
+          milestone: 'Balance Payment',
+          category: 'all',
+          amount: totalSelling - paidNum,
+          paidAmount: 0,
+          status: 'upcoming',
+          dueDate: firstDate,
+        });
+        remCp.paymentLink = `${clientWebsiteBase.replace(/\/$/, '')}/pay-installment/${remCp._id}`;
+        remCp.paymentLinkEnabled = true;
+        await remCp.save();
+        createdPayments.push(remCp);
+      }
+    } else {
+      const cp = await CustomerPayment.create({
+        operation: operation._id,
+        milestone: totalSelling > paidNum ? 'Advance Deposit' : 'Full Service Invoice',
+        category: 'all',
+        amount: totalSelling,
+        paidAmount: 0,
+        status: 'upcoming',
+        dueDate: firstDate,
+      });
+      cp.paymentLink = `${clientWebsiteBase.replace(/\/$/, '')}/pay-installment/${cp._id}`;
+      cp.paymentLinkEnabled = true;
+      await cp.save();
+      createdPayments.push(cp);
+    }
+  } else if (totalSelling > 0) {
+    const cp = await CustomerPayment.create({
+      operation: operation._id,
+      milestone: isQuote ? 'Full Service Quote Payment' : 'Full Service Invoice',
+      category: 'all',
+      amount: totalSelling,
+      paidAmount: 0,
+      status: 'upcoming',
+      dueDate: firstDate,
+    });
+    cp.paymentLink = `${clientWebsiteBase.replace(/\/$/, '')}/pay-installment/${cp._id}`;
+    cp.paymentLinkEnabled = true;
+    await cp.save();
+    createdPayments.push(cp);
+  }
+
+  if (sourceEnquiryId) {
+    const staffName = req.user ? `${req.user.firstName} ${req.user.lastName || ''}`.trim() : 'Sales';
+    await Enquiry.findByIdAndUpdate(sourceEnquiryId, {
+      status: isQuote ? 'whatsapp-sent' : 'converted',
+      conversionValue: totalSelling,
+      unifiedBookingId: operationId,
+      $push: {
+        timeline: {
+          type: isQuote ? 'system' : 'converted',
+          title: isQuote ? `Micro Quote ${operationId} created` : `Converted to Micro Booking ${operationId}`,
+          description: `${resolvedTitle} · ₹${totalSelling.toLocaleString('en-IN')}`,
+          by: req.user?._id,
+          byName: staffName,
+          date: new Date(),
+          meta: { operationId: operation._id, operationCode: operationId, totalSelling, isQuote },
+        },
+      },
+    }).catch(console.error);
+  }
+
+  await logActivity({
+    req,
+    action: 'create',
+    entity: 'operation',
+    entityId: String(operation._id),
+    entityName: operationId,
+    description: `Created Micro ${isQuote ? 'Quotation' : 'Booking'} ${operationId} for ${leadName} (₹${totalSelling.toLocaleString('en-IN')})`,
+    meta: { operationCategory: 'micro', microServiceTypes: uniqueServiceTypes, totalSelling },
+  });
+
+  res.status(201).json({
+    status: 'success',
+    data: {
+      operation,
+      transports: createdTransports,
+      accommodations: createdAccommodations,
+      activities: createdActivities,
+      customerPayments: createdPayments,
+    },
+  });
+});
+
+// Public Customer View for Micro Quotation / Booking Web Link
+export const getPublicMicroOperation = asyncHandler(async (req: Request, res: Response) => {
+  const { id } = req.params;
+  const token = String(req.query.token || '').trim();
+
+  const operation = await Operation.findById(id).lean();
+  if (!operation) throw new AppError('Micro booking/quote not found', 404);
+
+  if (operation.publicToken && token !== operation.publicToken) {
+    throw new AppError('Invalid or expired access token', 403);
+  }
+
+  const [transports, accommodations, activities, customerPayments] = await Promise.all([
+    OperationTransport.find({ operation: operation._id }).sort({ 'legs.0.date': 1, createdAt: 1 }).lean(),
+    OperationAccommodation.find({ operation: operation._id }).sort({ checkIn: 1, createdAt: 1 }).lean(),
+    OperationActivity.find({ operation: operation._id }).sort({ date: 1, createdAt: 1 }).lean(),
+    CustomerPayment.find({ operation: operation._id }).sort({ dueDate: 1 }).lean(),
+  ]);
+
+  const totalBilled = customerPayments.reduce((s, cp) => s + (cp.amount || 0), 0) || operation.sellingPrice || 0;
+  const totalPaid = customerPayments.reduce((s, cp) => s + (cp.paidAmount || 0), 0);
+
+  // Return strictly customer-safe fields (no vendor costs, vendor names, or profit margins)
+  res.status(200).json({
+    status: 'success',
+    data: {
+      operation: {
+        _id: operation._id,
+        operationId: operation.operationId,
+        operationCategory: operation.operationCategory || 'micro',
+        microServiceTypes: operation.microServiceTypes || [],
+        customer: operation.customer,
+        customers: operation.customers,
+        destination: operation.destination,
+        travelDates: operation.travelDates,
+        sellingPrice: totalBilled,
+        totalPaid,
+        pendingAmount: Math.max(0, totalBilled - totalPaid),
+        status: operation.status,
+        microMeta: operation.microMeta || {},
+        createdAt: operation.createdAt,
+      },
+      transports: transports.map((t: any) => ({
+        _id: t._id,
+        type: t.type,
+        title: t.title,
+        airline: t.airline,
+        flightNumber: t.flightNumber,
+        pnr: t.pnr,
+        referenceCode: t.referenceCode,
+        sellingPrice: t.sellingPrice,
+        serviceDate: t.serviceDate,
+        optionGroup: t.optionGroup,
+        logoUrl: t.logoUrl,
+        details: t.details || {},
+        legs: t.legs || [],
+      })),
+      accommodations: accommodations.map((a: any) => ({
+        _id: a._id,
+        type: a.type,
+        name: a.name,
+        area: a.area,
+        roomCategory: a.roomCategory,
+        mealPlan: a.mealPlan,
+        checkIn: a.checkIn,
+        checkOut: a.checkOut,
+        nights: a.nights,
+        rooms: a.rooms,
+        confirmationNumber: a.confirmationNumber,
+        sellingPrice: a.sellingPrice,
+        optionGroup: a.optionGroup,
+        details: a.details || {},
+      })),
+      activities: activities.map((act: any) => ({
+        _id: act._id,
+        title: act.title,
+        description: act.description,
+        date: act.date,
+        duration: act.duration,
+        referenceCode: act.referenceCode,
+        sellingPrice: act.sellingPrice,
+        optionGroup: act.optionGroup,
+        details: act.details || {},
+      })),
+      customerPayments: customerPayments.map((cp: any) => ({
+        _id: cp._id,
+        milestone: cp.milestone,
+        amount: cp.amount,
+        paidAmount: cp.paidAmount,
+        status: cp.status,
+        dueDate: cp.dueDate,
+        paidDate: cp.paidDate,
+        paymentLink: cp.paymentLink,
+      })),
+    },
+  });
 });

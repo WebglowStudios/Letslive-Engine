@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { protect, requirePermission, managerOnly } from '../middleware/auth.js';
 import {
-  getOperations, getOperationById, createOperation, updateOperation, updateOperationDates, deleteOperation, groupServices, ungroupServices, recalculateOperation, syncOperationPricing, importFromItinerary,
+  getOperations, getOperationById, createOperation, createMicroOperation, getPublicMicroOperation, updateOperation, updateOperationDates, deleteOperation, groupServices, ungroupServices, recalculateOperation, syncOperationPricing, importFromItinerary,
   addTransport, updateTransport, deleteTransport,
   addAccommodation, updateAccommodation, deleteAccommodation,
   addActivity, updateActivity, deleteActivity,
@@ -13,10 +13,11 @@ import { getInstallmentDetails, createInstallmentOrder, verifyInstallmentPayment
 
 const router = Router();
 
-// Public Customer Installment Endpoints (Must be before auth middleware)
+// Public Customer Installment & Micro Web View Endpoints (Must be before auth middleware)
 router.get('/public-payments/:paymentId/details', getInstallmentDetails);
 router.post('/public-payments/:paymentId/create-order', createInstallmentOrder);
 router.post('/public-payments/:paymentId/verify', verifyInstallmentPayment);
+router.get('/public-micro/:id', getPublicMicroOperation);
 
 router.use(protect, requirePermission('dashboard.view'));
 
@@ -28,6 +29,7 @@ router.get('/salesperson/stats', requirePermission('dashboard.view'), getSalespe
 // Operations
 router.get('/', getOperations);
 router.post('/', createOperation);
+router.post('/micro', createMicroOperation);
 router.get('/:id', getOperationById);
 router.put('/:id', updateOperation);
 router.put('/:id/dates', managerOnly, updateOperationDates);

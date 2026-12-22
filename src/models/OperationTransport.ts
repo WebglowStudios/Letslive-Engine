@@ -42,6 +42,16 @@ export interface IOperationTransport extends Document {
   groupId?: mongoose.Types.ObjectId;
   isGroupMaster?: boolean;
   linkedBooking?: mongoose.Types.ObjectId;
+  hsnSac?: string;
+  qty?: number;
+  qtyUnit?: string;
+  gstRate?: number;
+  taxMode?: 'inclusive' | 'exclusive' | 'none';
+  logoUrl?: string;
+  optionGroup?: string;
+  referenceCode?: string;
+  serviceDate?: Date;
+  details?: Record<string, any>;
   legs: ITransferLeg[];
   createdAt: Date;
   updatedAt: Date;
@@ -93,6 +103,16 @@ const schema = new Schema<IOperationTransport>(
     groupId:       { type: mongoose.Schema.Types.ObjectId, ref: 'OperationTransport' },
     isGroupMaster: { type: Boolean, default: false },
     linkedBooking: { type: mongoose.Schema.Types.ObjectId, ref: 'Booking' },
+    hsnSac:        { type: String, default: '' },
+    qty:           { type: Number, default: 1 },
+    qtyUnit:       { type: String, default: 'Pax' },
+    gstRate:       { type: Number, default: 0 },
+    taxMode:       { type: String, enum: ['inclusive', 'exclusive', 'none'], default: 'none' },
+    logoUrl:       { type: String, default: '' },
+    optionGroup:   { type: String, default: '' },
+    referenceCode: { type: String, default: '' },
+    serviceDate:   { type: Date },
+    details:       { type: Schema.Types.Mixed },
     // Use direct array notation for sub-document arrays in Mongoose TS
     legs:          { type: [legSchema], default: [] },
   },

@@ -53,6 +53,10 @@ export interface IOperation extends Document {
   profitPercentage: number;
   incentiveAmount?: number;
   status: 'planning' | 'booked' | 'vendor-confirmed' | 'in-progress' | 'completed' | 'cancelled';
+  operationCategory?: 'package' | 'micro';
+  microServiceTypes?: string[];
+  publicToken?: string;
+  microMeta?: Record<string, any>;
   voucherGenerated: boolean;
   taxInvoice?: Record<string, any>;
   advanceAllotments?: {
@@ -133,6 +137,15 @@ export interface IOperation extends Document {
       enum: ['planning', 'booked', 'vendor-confirmed', 'in-progress', 'completed', 'cancelled'],
       default: 'planning',
     },
+    operationCategory: {
+      type: String,
+      enum: ['package', 'micro'],
+      default: 'package',
+      index: true,
+    },
+    microServiceTypes: [{ type: String }],
+    publicToken: { type: String },
+    microMeta: { type: Schema.Types.Mixed },
     voucherGenerated: { type: Boolean, default: false },
     taxInvoice: { type: Schema.Types.Mixed },
     advanceAllotments: {
