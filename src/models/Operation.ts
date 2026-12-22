@@ -33,6 +33,7 @@ export interface IOperation extends Document {
   priceUnit?: 'person' | 'couple' | 'group' | 'family';
   customPricing?: {
     flightPrice?: number;
+    flightManualOverride?: boolean;
     hotelPrice?: number;
     landPrice?: number;
     visaPrice?: number;
@@ -104,6 +105,7 @@ export interface IOperation extends Document {
     },
     customPricing: {
       flightPrice: { type: Number },
+      flightManualOverride: { type: Boolean, default: false },
       hotelPrice: { type: Number },
       landPrice: { type: Number },
       visaPrice: { type: Number },

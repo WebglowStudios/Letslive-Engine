@@ -18,7 +18,7 @@ export async function autoCreateOperationFromBooking(bookingId: string | mongoos
     }
 
     const populatedBooking = await Booking.findById(bookingId)
-      .populate('package', 'name price isGroupTour customDestinationText priceUnit flightPrice hotelPrice landCost activityAndTransportPrice visaPrice')
+      .populate('package', 'name price isGroupTour customDestinationText priceUnit flightPrice trainPrice trainsIncluded cruiseIncluded cruisePrice hotelPrice landCost activityAndTransportPrice visaPrice')
       .populate('destination', 'name')
       .populate('user', 'firstName lastName email phone');
 
@@ -92,7 +92,7 @@ export async function autoCreateOperationFromBooking(bookingId: string | mongoos
         assignedTo: undefined,
         priceUnit: (pkg?.priceUnit as any) || 'person',
         customPricing: pkg ? {
-          flightPrice: pkg.flightPrice,
+          flightPrice: ((pkg.flightPrice || 0) + (pkg.trainsIncluded ? (pkg.trainPrice || 0) : 0) + (pkg.cruiseIncluded ? (pkg.cruisePrice || 0) : 0)) || pkg.flightPrice,
           hotelPrice: pkg.hotelPrice,
           landPrice: (pkg.landCost || 0) + (pkg.activityAndTransportPrice || 0),
           visaPrice: pkg.visaPrice,

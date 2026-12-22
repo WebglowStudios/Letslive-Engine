@@ -538,12 +538,21 @@ export const recalculateOperation = asyncHandler(async (req: Request, res: Respo
   const compMultiplier = isBundleUnit ? 1 : unitMultiplier;
 
   const transportSelling = transports.reduce((s, t) => s + (t.sellingPrice || 0), 0);
-  const customOrPkgFlight = (operation as any).customPricing?.flightPrice !== undefined
-    ? Math.round(((operation as any).customPricing.flightPrice || 0) * compMultiplier)
-    : ((pkg?.flightPrice || 0) * unitMultiplier);
-  const computedFlight = transportSelling > 0
-    ? transportSelling
-    : (customOrPkgFlight > 0 ? customOrPkgFlight : flightMilestonesTotal);
+  const pkgTransportUnit =
+    (pkg?.flightPrice || 0) +
+    (pkg?.trainsIncluded ? (pkg?.trainPrice || 0) : 0) +
+    (pkg?.cruiseIncluded ? (pkg?.cruisePrice || 0) : 0);
+  const customFlightRaw = (operation as any).customPricing?.flightPrice;
+  const isFlightManualOverride = Boolean((operation as any).customPricing?.flightManualOverride);
+  const customOrPkgFlight = customFlightRaw !== undefined
+    ? Math.round((customFlightRaw || 0) * compMultiplier)
+    : (pkgTransportUnit * unitMultiplier);
+  // Customer Flight/Train Charge comes from customer quotes/payments — never let transport vendor/item entries undercut billed flight charges
+  const computedFlight = isFlightManualOverride
+    ? customOrPkgFlight
+    : flightMilestonesTotal > 0
+      ? Math.max(customOrPkgFlight, flightMilestonesTotal)
+      : (customOrPkgFlight > 0 ? customOrPkgFlight : transportSelling);
 
   const hotelSelling = accommodations.reduce((s, a) => s + (a.sellingPrice || 0), 0);
   const baseHotel = hotelSelling > 0
@@ -633,8 +642,9 @@ export const recalculateOperation = asyncHandler(async (req: Request, res: Respo
 
   const formulaSelling = computedFlight + computedHotel + computedLand + computedVisa + computedInsurance + computedMisc + computedPackageRemaining;
 
+  const isFromSyncPricing = Boolean((req as any)._fromSyncPricing);
   let newSellingPrice = formulaSelling > 0
-    ? formulaSelling
+    ? (isFromSyncPricing ? formulaSelling : Math.max(formulaSelling, totalCustomerBilled))
     : (totalCustomerBilled > 0 ? totalCustomerBilled : (operation.sellingPrice || 0));
 
   // Sync CustomerPayment schedule so pending amount automatically reflects the new selling price
@@ -782,7 +792,10 @@ export const syncOperationPricing = asyncHandler(async (req: Request, res: Respo
     const perUnitPrice = effectiveMultiplier > 1 ? numPrice / effectiveMultiplier : numPrice;
 
     if (component === 'hotel') (operation as any).customPricing.hotelPrice = perUnitPrice;
-    else if (component === 'flight') (operation as any).customPricing.flightPrice = perUnitPrice;
+    else if (component === 'flight') {
+      (operation as any).customPricing.flightPrice = perUnitPrice;
+      (operation as any).customPricing.flightManualOverride = true;
+    }
     else if (component === 'land') (operation as any).customPricing.landPrice = perUnitPrice;
     else if (component === 'visa') (operation as any).customPricing.visaPrice = perUnitPrice;
     else if (component === 'insurance') (operation as any).customPricing.insurancePrice = numPrice;
@@ -794,6 +807,7 @@ export const syncOperationPricing = asyncHandler(async (req: Request, res: Respo
     (operation as any).customPricing = {
       ...((operation as any).customPricing || {}),
       ...customPricing,
+      ...(customPricing.flightPrice !== undefined ? { flightManualOverride: true } : {}),
     };
   }
 
@@ -832,6 +846,7 @@ export const syncOperationPricing = asyncHandler(async (req: Request, res: Respo
 
   // Forward to recalculate
   req.params.id = opId;
+  (req as any)._fromSyncPricing = true;
   return (recalculateOperation as any)(req, res);
 });
 
