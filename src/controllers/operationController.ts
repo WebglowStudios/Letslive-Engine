@@ -643,12 +643,18 @@ export const recalculateOperation = asyncHandler(async (req: Request, res: Respo
   const formulaSelling = computedFlight + computedHotel + computedLand + computedVisa + computedInsurance + computedMisc + computedPackageRemaining;
 
   const isFromSyncPricing = Boolean((req as any)._fromSyncPricing);
-  let newSellingPrice = formulaSelling > 0
-    ? (isFromSyncPricing ? formulaSelling : Math.max(formulaSelling, totalCustomerBilled))
-    : (totalCustomerBilled > 0 ? totalCustomerBilled : (operation.sellingPrice || 0));
+  const preserveCustomerTotal = Boolean((req as any)._preserveCustomerTotal);
+  let newSellingPrice = preserveCustomerTotal
+    ? (totalCustomerBilled > 0 ? totalCustomerBilled : (operation.sellingPrice || 0))
+    : formulaSelling > 0
+      ? (isFromSyncPricing
+          ? Math.max(formulaSelling, totalCustomerReceived)
+          : Math.max(formulaSelling, totalCustomerBilled))
+      : (totalCustomerBilled > 0 ? totalCustomerBilled : (operation.sellingPrice || 0));
 
-  // Sync CustomerPayment schedule so pending amount automatically reflects the new selling price
-  if (newSellingPrice > 0 && Math.abs(newSellingPrice - totalCustomerBilled) > 0.01) {
+  // Sync CustomerPayment schedule ONLY when explicitly triggered by pricing/pax sync (syncOperationPricing),
+  // never manufacture phantom "Balance Due" cards during regular saves or non-billable passenger additions.
+  if (isFromSyncPricing && newSellingPrice > 0 && Math.abs(newSellingPrice - totalCustomerBilled) > 0.01) {
     const diff = newSellingPrice - totalCustomerBilled;
     if (diff > 0) {
       // Find an existing upcoming/pending installment to absorb the increase
@@ -1810,6 +1816,51 @@ export const addOperationPassenger = asyncHandler(async (req: Request, res: Resp
 
     await booking.save();
     
+    // Preserve existing bundled pricing so adding a passenger without extra billing (or with custom per-pax rates)
+    // never silently multiplies the entire operation price by newPax during recalculateOperation.
+    const existingUnit = String((operation as any).priceUnit || pkg?.priceUnit || 'person').toLowerCase();
+    const prevUnitMultiplier =
+      existingUnit === 'group' || existingUnit === 'family'
+        ? 1
+        : existingUnit === 'couple'
+          ? Math.max(1, Math.ceil(Math.max(1, prevPax) / 2))
+          : Math.max(1, prevPax);
+    const curCustom = (operation as any).customPricing || {};
+    const prevFlightTotal = curCustom.flightPrice !== undefined
+      ? Math.round((curCustom.flightPrice || 0) * prevUnitMultiplier)
+      : Math.round(((pkg?.flightPrice || 0) + (pkg?.trainsIncluded ? (pkg?.trainPrice || 0) : 0) + (pkg?.cruiseIncluded ? (pkg?.cruisePrice || 0) : 0)) * prevUnitMultiplier);
+    const prevHotelTotal = curCustom.hotelPrice !== undefined
+      ? Math.round((curCustom.hotelPrice || 0) * prevUnitMultiplier)
+      : Math.round((pkg?.hotelPrice || 0) * prevUnitMultiplier);
+    const prevLandTotal = curCustom.landPrice !== undefined
+      ? Math.round((curCustom.landPrice || 0) * prevUnitMultiplier)
+      : Math.round(((pkg?.landCost || 0) + (pkg?.activityAndTransportPrice || 0)) * prevUnitMultiplier);
+    const prevVisaTotal = curCustom.visaPrice !== undefined
+      ? Math.round((curCustom.visaPrice || 0) * prevUnitMultiplier)
+      : Math.round((pkg?.visaPrice || 0) * prevUnitMultiplier);
+
+    if (existingUnit !== 'group' && existingUnit !== 'family') {
+      (operation as any).priceUnit = 'group';
+      (operation as any).customPricing = {
+        ...curCustom,
+        ...(prevFlightTotal > 0 ? { flightPrice: prevFlightTotal } : {}),
+        ...(prevHotelTotal > 0 ? { hotelPrice: prevHotelTotal } : {}),
+        ...(prevLandTotal > 0 ? { landPrice: prevLandTotal } : {}),
+        ...(prevVisaTotal > 0 ? { visaPrice: prevVisaTotal } : {}),
+      };
+    }
+
+    if (shouldBillExtra && totalPassengerExtra > 0) {
+      const updatedCustom = (operation as any).customPricing || {};
+      (operation as any).customPricing = {
+        ...updatedCustom,
+        ...(rawFlightPrice > 0 ? { flightPrice: (updatedCustom.flightPrice || 0) + rawFlightPrice } : {}),
+        ...(rawLandPrice > 0 ? { landPrice: (updatedCustom.landPrice || 0) + rawLandPrice } : {}),
+        ...(rawVisaPrice > 0 ? { visaPrice: (updatedCustom.visaPrice || 0) + rawVisaPrice } : {}),
+      };
+    }
+    operation.markModified('customPricing');
+
     // Update pax in operation customers array directly from updated passenger count
     const custIndex = operation.bookings?.findIndex((b: any) => String(b) === String(bookingId));
     if (custIndex !== undefined && custIndex !== -1 && operation.customers[custIndex]) {
@@ -1835,8 +1886,9 @@ export const addOperationPassenger = asyncHandler(async (req: Request, res: Resp
       );
     }
 
-    // Forward to recalculate so updated totals and pending amounts are returned
+    // Forward to recalculate without altering CustomerPayments (addOperationPassenger already created exact billing if billExtra=true)
     req.params.id = String(operation._id);
+    (req as any)._preserveCustomerTotal = true;
     return (recalculateOperation as any)(req, res);
 
   } else if (mode === 'new') {
