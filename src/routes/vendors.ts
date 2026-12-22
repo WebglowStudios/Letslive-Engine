@@ -7,35 +7,10 @@ import OperationAccommodation from '../models/OperationAccommodation.js';
 import OperationTransport from '../models/OperationTransport.js';
 import OperationActivity from '../models/OperationActivity.js';
 import VendorPayment from '../models/VendorPayment.js';
+import { getVendorRegexes, syncUnregisteredOperationVendors } from '../utils/vendorSync.js';
 
 const router = Router();
 router.use(protect, requirePermission('dashboard.view'));
-
-// Helper: Escape special characters for regex
-function escapeRegex(s: string): string {
-  return s.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&');
-}
-
-// Helper: Build resilient regex matchers for a vendor name
-function getVendorRegexes(name: string): RegExp[] {
-  const trimmed = (name || '').trim();
-  if (!trimmed) return [];
-  const escaped = escapeRegex(trimmed);
-  const exact = new RegExp('^' + escaped + '$', 'i');
-
-  // Strip common company suffix words and parenthetical notes like (TBA)/(TBD)
-  const cleaned = trimmed
-    .replace(/\s*\([^)]*\)\s*/g, ' ')
-    .replace(/\s*(pvt\s*ltd|ltd|india|co\.|travels|holidays|tourism|vacation|dmc\s*north\s*india)\b/gi, '')
-    .replace(/\s+/g, ' ')
-    .trim();
-
-  if (cleaned.length >= 3 && cleaned.toLowerCase() !== trimmed.toLowerCase()) {
-    const flex = new RegExp(escapeRegex(cleaned), 'i');
-    return [exact, flex];
-  }
-  return [exact];
-}
 
 // Helper: Extract primary customer details from operation
 function extractCustomer(op: any) {
@@ -70,8 +45,6 @@ router.get('/', asyncHandler(async (req: Request, res: Response) => {
     filter.name = new RegExp(req.query.search as string, 'i');
   }
 
-  const vendors = await Vendor.find(filter).sort({ name: 1 }).lean();
-
   // Load all assigned operations data in a single batch for ultra-fast aggregation
   const [allAccs, allTrs, allActs] = await Promise.all([
     OperationAccommodation.find(
@@ -80,7 +53,7 @@ router.get('/', asyncHandler(async (req: Request, res: Response) => {
     ).lean(),
     OperationTransport.find(
       { vendorName: { $exists: true, $ne: '' } },
-      'vendorName vendorCost paidAmount paymentStatus operation'
+      'vendorName vendorContact vendorEmail type vendorCost paidAmount paymentStatus operation'
     ).lean(),
     OperationActivity.find(
       {
@@ -89,9 +62,14 @@ router.get('/', asyncHandler(async (req: Request, res: Response) => {
           { 'transfers.vendorName': { $exists: true, $ne: '' } }
         ]
       },
-      'vendorName vendorCost paidAmount paymentStatus operation transfers'
+      'vendorName vendorContact vendorEmail vendorCost paidAmount paymentStatus operation transfers'
     ).lean(),
   ]);
+
+  // Auto-register any manually-entered Ops vendors (e.g. from Accommodation/Transport/Activity cards)
+  await syncUnregisteredOperationVendors({ allAccs, allTrs, allActs });
+
+  const vendors = await Vendor.find(filter).sort({ name: 1 }).lean();
 
   const vendorsWithStats = vendors.map((v) => {
     const regexes = getVendorRegexes(v.name);

@@ -14,6 +14,7 @@ import { AppError } from '../middleware/errorHandler.js';
 import { sendPaymentReminder } from '../services/emailService.js';
 import { logActivity } from '../utils/logActivity.js';
 import { updateOperationDatesAndSync } from '../utils/dateSync.js';
+import { ensureVendorInDirectory, inferVendorTypeFromTransport } from '../utils/vendorSync.js';
 
 const SALES_ONLY_ROLES = new Set(['sales-staff', 'sales-manager']);
 const OPS_ONLY_ROLES = new Set(['ops-staff']);
@@ -1247,11 +1248,23 @@ export const importFromItinerary = asyncHandler(async (req: Request, res: Respon
 
 export const addTransport = asyncHandler(async (req: Request, res: Response) => {
   const item = await OperationTransport.create({ ...req.body, operation: req.params.id });
+  ensureVendorInDirectory({
+    vendorName: item.vendorName,
+    type: inferVendorTypeFromTransport(item.type),
+    phone: item.vendorContact,
+    email: item.vendorEmail,
+  }).catch((err) => console.error('Vendor auto-sync error:', err));
   res.status(201).json({ status: 'success', data: item });
 });
 export const updateTransport = asyncHandler(async (req: Request, res: Response) => {
   const item = await OperationTransport.findByIdAndUpdate(req.params.itemId, req.body, { new: true });
   if (!item) throw new AppError('Transport not found', 404);
+  ensureVendorInDirectory({
+    vendorName: item.vendorName,
+    type: inferVendorTypeFromTransport(item.type),
+    phone: item.vendorContact,
+    email: item.vendorEmail,
+  }).catch((err) => console.error('Vendor auto-sync error:', err));
   res.status(200).json({ status: 'success', data: item });
 });
 export const deleteTransport = asyncHandler(async (req: Request, res: Response) => {
@@ -1263,6 +1276,10 @@ export const deleteTransport = asyncHandler(async (req: Request, res: Response) 
 
 export const addAccommodation = asyncHandler(async (req: Request, res: Response) => {
   const item = await OperationAccommodation.create({ ...req.body, operation: req.params.id });
+  ensureVendorInDirectory({
+    vendorName: item.vendorName,
+    type: 'hotel',
+  }).catch((err) => console.error('Vendor auto-sync error:', err));
   res.status(201).json({ status: 'success', data: item });
 });
 export const updateAccommodation = asyncHandler(async (req: Request, res: Response) => {
@@ -1303,6 +1320,11 @@ export const updateAccommodation = asyncHandler(async (req: Request, res: Respon
     }
   }
 
+  ensureVendorInDirectory({
+    vendorName: item.vendorName,
+    type: 'hotel',
+  }).catch((err) => console.error('Vendor auto-sync error:', err));
+
   res.status(200).json({ status: 'success', data: item });
 });
 export const deleteAccommodation = asyncHandler(async (req: Request, res: Response) => {
@@ -1314,11 +1336,37 @@ export const deleteAccommodation = asyncHandler(async (req: Request, res: Respon
 
 export const addActivity = asyncHandler(async (req: Request, res: Response) => {
   const item = await OperationActivity.create({ ...req.body, operation: req.params.id });
+  ensureVendorInDirectory({
+    vendorName: item.vendorName,
+    type: 'activity',
+    phone: item.vendorContact,
+    email: item.vendorEmail,
+  }).catch((err) => console.error('Vendor auto-sync error:', err));
+  for (const tr of (item.transfers || [])) {
+    ensureVendorInDirectory({
+      vendorName: tr.vendorName,
+      type: 'vehicle',
+      phone: tr.vendorContact,
+    }).catch((err) => console.error('Vendor transfer auto-sync error:', err));
+  }
   res.status(201).json({ status: 'success', data: item });
 });
 export const updateActivity = asyncHandler(async (req: Request, res: Response) => {
   const item = await OperationActivity.findByIdAndUpdate(req.params.itemId, req.body, { new: true });
   if (!item) throw new AppError('Activity not found', 404);
+  ensureVendorInDirectory({
+    vendorName: item.vendorName,
+    type: 'activity',
+    phone: item.vendorContact,
+    email: item.vendorEmail,
+  }).catch((err) => console.error('Vendor auto-sync error:', err));
+  for (const tr of (item.transfers || [])) {
+    ensureVendorInDirectory({
+      vendorName: tr.vendorName,
+      type: 'vehicle',
+      phone: tr.vendorContact,
+    }).catch((err) => console.error('Vendor transfer auto-sync error:', err));
+  }
   res.status(200).json({ status: 'success', data: item });
 });
 export const deleteActivity = asyncHandler(async (req: Request, res: Response) => {
