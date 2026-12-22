@@ -2131,6 +2131,137 @@ async function getNextMicroOperationId(): Promise<string> {
   return candidate;
 }
 
+async function syncMicroServiceChildren(params: {
+  operationId: any;
+  services: any[];
+  resolvedTitle: string;
+  paxCount: number;
+  firstDate: Date;
+  preservedVendorPayments?: Record<string, { paidAmount: number; paymentStatus: string }>;
+}) {
+  const { operationId, services, resolvedTitle, paxCount, firstDate, preservedVendorPayments = {} } = params;
+  const createdTransports: any[] = [];
+  const createdAccommodations: any[] = [];
+  const createdActivities: any[] = [];
+
+  for (const s of services) {
+    const stype = String(s.serviceType || 'flight').toLowerCase();
+    const details = s.details || {};
+    const vName = String(s.vendorName || '').trim() || 'Direct Vendor';
+    const vCost = Number(s.vendorCost) || 0;
+    const sPrice = Number(s.sellingPrice) || 0;
+    const refCode = String(s.referenceCode || details.pnr || details.confirmationNo || details.ticketCode || details.vehicleNumber || '').trim();
+    const prev = s.existingId ? preservedVendorPayments[String(s.existingId)] : undefined;
+    const paidAmount = prev ? Math.min(vCost, Number(prev.paidAmount) || 0) : 0;
+    const rawPayStatus = prev?.paymentStatus || (paidAmount >= vCost && vCost > 0 ? 'paid' : paidAmount > 0 ? 'partial' : 'pending');
+    const paymentStatus = (['paid', 'partial', 'pending'].includes(rawPayStatus) ? rawPayStatus : 'pending') as 'pending' | 'partial' | 'paid';
+
+    const commonMeta = {
+      hsnSac: String(s.hsnSac || '').trim(),
+      qty: Math.max(1, Number(s.qty) || paxCount),
+      qtyUnit: String(s.qtyUnit || 'Pax'),
+      gstRate: Number(s.gstRate) || 0,
+      taxMode: (['inclusive', 'exclusive', 'none'].includes(String(s.taxMode)) ? s.taxMode : 'none') as 'inclusive' | 'exclusive' | 'none',
+      logoUrl: String(s.logoUrl || '').trim(),
+      optionGroup: String(s.optionGroup || 'Primary Itinerary'),
+      details,
+    };
+
+    if (stype === 'flight' || stype === 'train' || stype === 'cab') {
+      const mappedType = stype === 'cab'
+        ? (String(details.transportMode || '').toLowerCase().includes('ferry')
+            ? 'ferry'
+            : String(details.transportMode || '').toLowerCase().includes('bus')
+              ? 'bus'
+              : 'road')
+        : stype;
+
+      const trDoc = await OperationTransport.create({
+        operation: operationId,
+        type: mappedType,
+        title: String(s.title || resolvedTitle),
+        airline: details.airline || details.trainNameNo || details.operatorName || '',
+        flightNumber: details.flightNumber || details.coachSeat || '',
+        pnr: refCode,
+        vendorName: vName,
+        vendorCost: vCost,
+        paidAmount,
+        sellingPrice: sPrice,
+        paymentStatus,
+        referenceCode: refCode,
+        serviceDate: s.serviceDate ? new Date(s.serviceDate) : firstDate,
+        ...commonMeta,
+        legs: [
+          {
+            from: details.from || details.pickup || '',
+            to: details.to || details.drop || '',
+            date: s.serviceDate ? new Date(s.serviceDate) : firstDate,
+            tripDay: 'Day 1',
+            vehicleType: stype === 'flight' ? 'Flight' : stype === 'train' ? 'Train' : (details.vehicleType || details.transportMode || 'Cab'),
+            airline: details.airline || details.trainNameNo || details.operatorName || '',
+            flightNumber: details.flightNumber || '',
+            pnr: refCode,
+            departureTime: details.departureTime || details.pickupTime || '',
+            arrivalTime: details.arrivalTime || '',
+            driverName: details.driverName || '',
+            driverContact: details.driverContact || '',
+            vehicleNumber: details.vehicleNumber || '',
+            notes: details.inclusions || details.terminal || '',
+          },
+        ],
+      });
+      createdTransports.push(trDoc);
+      ensureVendorInDirectory({ vendorName: vName, type: inferVendorTypeFromTransport(mappedType) }).catch(console.error);
+    } else if (stype === 'hotel') {
+      const checkInDate = details.checkIn ? new Date(details.checkIn) : (s.serviceDate ? new Date(s.serviceDate) : firstDate);
+      const checkOutDate = details.checkOut
+        ? new Date(details.checkOut)
+        : new Date(checkInDate.getTime() + Math.max(1, Number(details.nights) || 1) * 24 * 60 * 60 * 1000);
+      const accDoc = await OperationAccommodation.create({
+        operation: operationId,
+        type: 'hotel',
+        name: details.hotelName || String(s.title || 'Hotel Stay'),
+        area: details.city || details.area || '',
+        roomCategory: details.roomCategory || details.roomCategories || 'Standard Room',
+        mealPlan: details.mealPlan || 'CP',
+        checkIn: isNaN(checkInDate.getTime()) ? firstDate : checkInDate,
+        checkOut: isNaN(checkOutDate.getTime()) ? firstDate : checkOutDate,
+        rooms: Math.max(1, Number(details.rooms) || 1),
+        confirmationNumber: refCode,
+        tripDay: 'Day 1',
+        vendorName: vName,
+        vendorCost: vCost,
+        paidAmount,
+        sellingPrice: sPrice,
+        paymentStatus,
+        ...commonMeta,
+      });
+      createdAccommodations.push(accDoc);
+      ensureVendorInDirectory({ vendorName: vName, type: 'hotel' }).catch(console.error);
+    } else {
+      const actDoc = await OperationActivity.create({
+        operation: operationId,
+        title: details.activityName || String(s.title || 'Activity'),
+        description: details.inclusions || '',
+        date: s.serviceDate ? new Date(s.serviceDate) : firstDate,
+        duration: details.slotTime || details.timeSlot || details.duration || '',
+        tripDay: 'Day 1',
+        vendorName: vName,
+        vendorCost: vCost,
+        paidAmount,
+        sellingPrice: sPrice,
+        paymentStatus,
+        referenceCode: refCode,
+        ...commonMeta,
+      });
+      createdActivities.push(actDoc);
+      ensureVendorInDirectory({ vendorName: vName, type: 'activity' }).catch(console.error);
+    }
+  }
+
+  return { createdTransports, createdAccommodations, createdActivities };
+}
+
 export const createMicroOperation = asyncHandler(async (req: Request, res: Response) => {
   const {
     bookingMode = 'booking',
@@ -2267,116 +2398,13 @@ export const createMicroOperation = asyncHandler(async (req: Request, res: Respo
     },
   });
 
-  const createdTransports: any[] = [];
-  const createdAccommodations: any[] = [];
-  const createdActivities: any[] = [];
-
-  for (const s of services) {
-    const stype = String(s.serviceType || 'flight').toLowerCase();
-    const details = s.details || {};
-    const vName = String(s.vendorName || '').trim() || 'Direct Vendor';
-    const vCost = Number(s.vendorCost) || 0;
-    const sPrice = Number(s.sellingPrice) || 0;
-    const refCode = String(s.referenceCode || details.pnr || details.confirmationNo || details.ticketCode || details.vehicleNumber || '').trim();
-    const commonMeta = {
-      hsnSac: String(s.hsnSac || '').trim(),
-      qty: Math.max(1, Number(s.qty) || paxCount),
-      qtyUnit: String(s.qtyUnit || 'Pax'),
-      gstRate: Number(s.gstRate) || 0,
-      taxMode: (['inclusive', 'exclusive', 'none'].includes(String(s.taxMode)) ? s.taxMode : 'none') as 'inclusive' | 'exclusive' | 'none',
-      logoUrl: String(s.logoUrl || '').trim(),
-      optionGroup: String(s.optionGroup || 'Primary Itinerary'),
-      details,
-    };
-
-    if (stype === 'flight' || stype === 'train' || stype === 'cab') {
-      const mappedType = stype === 'cab'
-        ? (String(details.transportMode || '').toLowerCase().includes('ferry')
-            ? 'ferry'
-            : String(details.transportMode || '').toLowerCase().includes('bus')
-              ? 'bus'
-              : 'road')
-        : stype;
-
-      const trDoc = await OperationTransport.create({
-        operation: operation._id,
-        type: mappedType,
-        title: String(s.title || resolvedTitle),
-        airline: details.airline || details.trainNameNo || details.operatorName || '',
-        flightNumber: details.flightNumber || details.coachSeat || '',
-        pnr: refCode,
-        vendorName: vName,
-        vendorCost: vCost,
-        sellingPrice: sPrice,
-        paymentStatus: 'pending',
-        referenceCode: refCode,
-        serviceDate: s.serviceDate ? new Date(s.serviceDate) : firstDate,
-        ...commonMeta,
-        legs: [
-          {
-            from: details.from || details.pickup || '',
-            to: details.to || details.drop || '',
-            date: s.serviceDate ? new Date(s.serviceDate) : firstDate,
-            tripDay: 'Day 1',
-            vehicleType: stype === 'flight' ? 'Flight' : stype === 'train' ? 'Train' : (details.vehicleType || details.transportMode || 'Cab'),
-            airline: details.airline || details.trainNameNo || details.operatorName || '',
-            flightNumber: details.flightNumber || '',
-            pnr: refCode,
-            departureTime: details.departureTime || details.pickupTime || '',
-            arrivalTime: details.arrivalTime || '',
-            driverName: details.driverName || '',
-            driverContact: details.driverContact || '',
-            vehicleNumber: details.vehicleNumber || '',
-            notes: details.inclusions || details.terminal || '',
-          },
-        ],
-      });
-      createdTransports.push(trDoc);
-      ensureVendorInDirectory({ vendorName: vName, type: inferVendorTypeFromTransport(mappedType) }).catch(console.error);
-    } else if (stype === 'hotel') {
-      const checkInDate = details.checkIn ? new Date(details.checkIn) : (s.serviceDate ? new Date(s.serviceDate) : firstDate);
-      const checkOutDate = details.checkOut
-        ? new Date(details.checkOut)
-        : new Date(checkInDate.getTime() + Math.max(1, Number(details.nights) || 1) * 24 * 60 * 60 * 1000);
-      const accDoc = await OperationAccommodation.create({
-        operation: operation._id,
-        type: 'hotel',
-        name: details.hotelName || String(s.title || 'Hotel Stay'),
-        area: details.city || details.area || '',
-        roomCategory: details.roomCategory || 'Standard Room',
-        mealPlan: details.mealPlan || 'CP',
-        checkIn: checkInDate,
-        checkOut: checkOutDate,
-        rooms: Math.max(1, Number(details.rooms) || 1),
-        confirmationNumber: refCode,
-        tripDay: 'Day 1',
-        vendorName: vName,
-        vendorCost: vCost,
-        sellingPrice: sPrice,
-        paymentStatus: 'pending',
-        ...commonMeta,
-      });
-      createdAccommodations.push(accDoc);
-      ensureVendorInDirectory({ vendorName: vName, type: 'hotel' }).catch(console.error);
-    } else {
-      const actDoc = await OperationActivity.create({
-        operation: operation._id,
-        title: details.activityName || String(s.title || 'Activity'),
-        description: details.inclusions || '',
-        date: s.serviceDate ? new Date(s.serviceDate) : firstDate,
-        duration: details.slotTime || details.duration || '',
-        tripDay: 'Day 1',
-        vendorName: vName,
-        vendorCost: vCost,
-        sellingPrice: sPrice,
-        paymentStatus: 'pending',
-        referenceCode: refCode,
-        ...commonMeta,
-      });
-      createdActivities.push(actDoc);
-      ensureVendorInDirectory({ vendorName: vName, type: 'activity' }).catch(console.error);
-    }
-  }
+  const { createdTransports, createdAccommodations, createdActivities } = await syncMicroServiceChildren({
+    operationId: operation._id,
+    services,
+    resolvedTitle,
+    paxCount,
+    firstDate,
+  });
 
   const createdPayments: any[] = [];
   const clientWebsiteBase = process.env.CLIENT_URL || 'https://www.letslivetours.com';
@@ -2491,6 +2519,189 @@ export const createMicroOperation = asyncHandler(async (req: Request, res: Respo
       accommodations: createdAccommodations,
       activities: createdActivities,
       customerPayments: createdPayments,
+    },
+  });
+});
+
+// Update existing Micro Quotation / Booking (services, travellers, pricing, GST meta)
+export const updateMicroOperation = asyncHandler(async (req: Request, res: Response) => {
+  const { id } = req.params;
+  const operation = await Operation.findById(id);
+  if (!operation) throw new AppError('Micro booking/quote not found', 404);
+
+  const {
+    bookingMode = (operation.microMeta as any)?.bookingMode || 'quote',
+    bookingTitle = '',
+    guestName,
+    guestPhone = '',
+    guestEmail = '',
+    travellers = [],
+    services = [],
+    salespersonId,
+    opsAssigneeId,
+    placeOfSupply = 'Maharashtra (27)',
+    customerGstin = '',
+    billingAddress = '',
+    notes = '',
+  } = req.body;
+
+  if (!Array.isArray(services) || services.length === 0) {
+    throw new AppError('Please keep at least one service on the micro booking/quote', 400);
+  }
+
+  const cleanTravellers = (Array.isArray(travellers) && travellers.length > 0
+    ? travellers
+    : [{ name: guestName || operation.customer?.name || 'Lead Guest', type: 'adult', phone: guestPhone }]
+  ).map((t: any, idx: number) => ({
+    id: t.id || `T-${idx + 1}`,
+    name: String(t.name || '').trim() || (idx === 0 ? (guestName || 'Lead Guest') : `Guest ${idx + 1}`),
+    type: (['adult', 'child', 'infant'].includes(String(t.type)) ? t.type : 'adult') as 'adult' | 'child' | 'infant',
+    age: t.age !== undefined && t.age !== '' && !isNaN(Number(t.age)) ? Number(t.age) : undefined,
+    phone: idx === 0 ? (guestPhone || t.phone || '') : (t.phone || ''),
+    idNumber: t.idNumber || t.passportNumber || undefined,
+    passportNumber: t.idNumber || t.passportNumber || undefined,
+  }));
+
+  const resolvedAdults = Math.max(1, cleanTravellers.filter((t: any) => t.type !== 'child' && t.type !== 'infant').length);
+  const resolvedChildren = cleanTravellers.filter((t: any) => t.type === 'child').length;
+  const paxCount = Math.max(1, cleanTravellers.length);
+  const leadName = String(guestName || cleanTravellers[0]?.name || 'Guest').trim();
+
+  await validateOperationAssignees(opsAssigneeId || undefined, salespersonId || undefined);
+
+  const uniqueServiceTypes = Array.from(
+    new Set(
+      services
+        .map((s: any) => String(s.serviceType || '').toLowerCase())
+        .filter((t: string) => ['flight', 'hotel', 'train', 'activity', 'cab'].includes(t))
+    )
+  );
+
+  const firstSvc = services[0] || {};
+  const firstDate = firstSvc.serviceDate ? new Date(firstSvc.serviceDate) : (operation.travelDates?.start || new Date());
+  const lastDateRaw = services
+    .map((s: any) => (s.details?.checkOut || s.serviceDate ? new Date(s.details?.checkOut || s.serviceDate) : firstDate))
+    .sort((a: Date, b: Date) => b.getTime() - a.getTime())[0];
+
+  const totalSelling = services.reduce((sum: number, s: any) => sum + (Number(s.sellingPrice) || 0), 0);
+  const totalVendorCost = services.reduce((sum: number, s: any) => sum + (Number(s.vendorCost) || 0), 0);
+
+  const serviceLabels: Record<string, string> = {
+    flight: 'Flight',
+    hotel: 'Hotel',
+    train: 'Train',
+    activity: 'Activity',
+    cab: 'Transport',
+  };
+  const resolvedTitle =
+    String(bookingTitle || '').trim() ||
+    (uniqueServiceTypes.length > 1
+      ? `${uniqueServiceTypes.map((t) => serviceLabels[t] || t).join(' + ')} (${paxCount} Guests)`
+      : String(firstSvc.title || `${serviceLabels[firstSvc.serviceType] || 'Micro'} Service`));
+  const resolvedDestination =
+    String(firstSvc.details?.city || firstSvc.details?.to || firstSvc.details?.drop || resolvedTitle).trim();
+
+  const [prevTr, prevAcc, prevAct] = await Promise.all([
+    OperationTransport.find({ operation: operation._id }).lean(),
+    OperationAccommodation.find({ operation: operation._id }).lean(),
+    OperationActivity.find({ operation: operation._id }).lean(),
+  ]);
+  const preservedVendorPayments: Record<string, { paidAmount: number; paymentStatus: string }> = {};
+  [...prevTr, ...prevAcc, ...prevAct].forEach((doc: any) => {
+    preservedVendorPayments[String(doc._id)] = {
+      paidAmount: Number(doc.paidAmount) || 0,
+      paymentStatus: doc.paymentStatus || 'pending',
+    };
+  });
+
+  await Promise.all([
+    OperationTransport.deleteMany({ operation: operation._id }),
+    OperationAccommodation.deleteMany({ operation: operation._id }),
+    OperationActivity.deleteMany({ operation: operation._id }),
+  ]);
+
+  const { createdTransports, createdAccommodations, createdActivities } = await syncMicroServiceChildren({
+    operationId: operation._id,
+    services,
+    resolvedTitle,
+    paxCount,
+    firstDate,
+    preservedVendorPayments,
+  });
+
+  const existingMeta = (operation.microMeta as Record<string, any>) || {};
+  operation.operationCategory = 'micro';
+  operation.microServiceTypes = uniqueServiceTypes;
+  operation.customer = {
+    name: leadName,
+    email: String(guestEmail || '').trim(),
+    phone: String(guestPhone || '').trim(),
+    pax: paxCount,
+    adults: resolvedAdults,
+    children: resolvedChildren,
+  };
+  operation.customers = [
+    {
+      name: leadName,
+      email: String(guestEmail || '').trim(),
+      phone: String(guestPhone || '').trim(),
+      pax: paxCount,
+      adults: resolvedAdults,
+      children: resolvedChildren,
+    },
+  ];
+  operation.destination = resolvedDestination;
+  operation.travelDates = {
+    start: isNaN(firstDate.getTime()) ? new Date() : firstDate,
+    end: isNaN(lastDateRaw?.getTime()) ? firstDate : lastDateRaw,
+  };
+  operation.assignedTo = opsAssigneeId || undefined;
+  if (salespersonId) operation.salesperson = salespersonId;
+  operation.sellingPrice = totalSelling;
+  operation.totalVendorCost = totalVendorCost;
+  operation.grossProfit = totalSelling - totalVendorCost;
+  operation.profitPercentage = totalSelling > 0 ? Math.round(((totalSelling - totalVendorCost) / totalSelling) * 100) : 0;
+  operation.notes = String(notes || '').trim();
+  if (bookingMode === 'booking' && operation.status === 'planning') {
+    operation.status = 'booked';
+  }
+  operation.microMeta = {
+    ...existingMeta,
+    title: resolvedTitle,
+    bookingMode,
+    isQuote: bookingMode === 'quote',
+    placeOfSupply,
+    customerGstin: String(customerGstin || '').trim().toUpperCase() || undefined,
+    billingAddress: String(billingAddress || '').trim() || undefined,
+    travellers: cleanTravellers,
+  };
+  await operation.save();
+
+  // Keep unpaid single installment in sync with edited total selling price
+  const existingPayments = await CustomerPayment.find({ operation: operation._id });
+  if (existingPayments.length === 1 && (existingPayments[0].paidAmount || 0) === 0 && (!existingPayments[0].financeStatus || existingPayments[0].financeStatus === 'none')) {
+    existingPayments[0].amount = totalSelling;
+    await existingPayments[0].save();
+  }
+
+  await logActivity({
+    req,
+    action: 'update',
+    entity: 'operation',
+    entityId: String(operation._id),
+    entityName: operation.operationId,
+    description: `Updated Micro ${bookingMode === 'quote' ? 'Quotation' : 'Booking'} ${operation.operationId} (₹${totalSelling.toLocaleString('en-IN')})`,
+    meta: { operationCategory: 'micro', microServiceTypes: uniqueServiceTypes, totalSelling },
+  });
+
+  res.status(200).json({
+    status: 'success',
+    data: {
+      operation,
+      transports: createdTransports,
+      accommodations: createdAccommodations,
+      activities: createdActivities,
+      customerPayments: existingPayments,
     },
   });
 });
