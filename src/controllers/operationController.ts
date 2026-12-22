@@ -2137,33 +2137,52 @@ async function syncMicroServiceChildren(params: {
   resolvedTitle: string;
   paxCount: number;
   firstDate: Date;
-  preservedVendorPayments?: Record<string, { paidAmount: number; paymentStatus: string }>;
+  preservedOpsMap?: Record<string, any>;
 }) {
-  const { operationId, services, resolvedTitle, paxCount, firstDate, preservedVendorPayments = {} } = params;
+  const { operationId, services, resolvedTitle, paxCount, firstDate, preservedOpsMap = {} } = params;
   const createdTransports: any[] = [];
   const createdAccommodations: any[] = [];
   const createdActivities: any[] = [];
 
   for (const s of services) {
     const stype = String(s.serviceType || 'flight').toLowerCase();
-    const details = s.details || {};
-    const vName = String(s.vendorName || '').trim() || 'Direct Vendor';
-    const vCost = Number(s.vendorCost) || 0;
+    const prev = s.existingId ? preservedOpsMap[String(s.existingId)] : undefined;
+    const prevDetails = prev?.details || {};
+    const details = { ...prevDetails, ...(s.details || {}) };
+
+    // Preserve Ops-managed vendor/cost/payment/tax fields if omitted from the quote/package form
+    const vName = s.vendorName !== undefined ? String(s.vendorName || '').trim() : String(prev?.vendorName || '').trim();
+    const vCost = s.vendorCost !== undefined ? (Number(s.vendorCost) || 0) : (Number(prev?.vendorCost) || 0);
     const sPrice = Number(s.sellingPrice) || 0;
-    const refCode = String(s.referenceCode || details.pnr || details.confirmationNo || details.ticketCode || details.vehicleNumber || '').trim();
-    const prev = s.existingId ? preservedVendorPayments[String(s.existingId)] : undefined;
+    const refCode = String(
+      s.referenceCode ||
+      details.pnr ||
+      details.confirmationNo ||
+      details.ticketCode ||
+      details.vehicleNumber ||
+      prev?.referenceCode ||
+      prev?.pnr ||
+      prev?.confirmationNumber ||
+      ''
+    ).trim();
+
     const paidAmount = prev ? Math.min(vCost, Number(prev.paidAmount) || 0) : 0;
     const rawPayStatus = prev?.paymentStatus || (paidAmount >= vCost && vCost > 0 ? 'paid' : paidAmount > 0 ? 'partial' : 'pending');
     const paymentStatus = (['paid', 'partial', 'pending'].includes(rawPayStatus) ? rawPayStatus : 'pending') as 'pending' | 'partial' | 'paid';
 
+    const resolvedGstRate = s.gstRate !== undefined ? (Number(s.gstRate) || 0) : (typeof prev?.gstRate === 'number' ? prev.gstRate : 0);
+    const resolvedTaxMode = (['inclusive', 'exclusive', 'none'].includes(String(s.taxMode))
+      ? s.taxMode
+      : (prev?.taxMode || 'none')) as 'inclusive' | 'exclusive' | 'none';
+
     const commonMeta = {
-      hsnSac: String(s.hsnSac || '').trim(),
-      qty: Math.max(1, Number(s.qty) || paxCount),
-      qtyUnit: String(s.qtyUnit || 'Pax'),
-      gstRate: Number(s.gstRate) || 0,
-      taxMode: (['inclusive', 'exclusive', 'none'].includes(String(s.taxMode)) ? s.taxMode : 'none') as 'inclusive' | 'exclusive' | 'none',
-      logoUrl: String(s.logoUrl || '').trim(),
-      optionGroup: String(s.optionGroup || 'Primary Itinerary'),
+      hsnSac: String(s.hsnSac ?? prev?.hsnSac ?? '').trim(),
+      qty: Math.max(1, Number(s.qty ?? prev?.qty) || paxCount),
+      qtyUnit: String(s.qtyUnit ?? prev?.qtyUnit ?? 'Pax'),
+      gstRate: resolvedGstRate,
+      taxMode: resolvedTaxMode,
+      logoUrl: String(s.logoUrl ?? prev?.logoUrl ?? '').trim(),
+      optionGroup: String(s.optionGroup ?? prev?.optionGroup ?? 'Primary Itinerary'),
       details,
     };
 
@@ -2175,13 +2194,14 @@ async function syncMicroServiceChildren(params: {
               ? 'bus'
               : 'road')
         : stype;
+      const prevLeg = prev?.legs?.[0] || {};
 
       const trDoc = await OperationTransport.create({
         operation: operationId,
         type: mappedType,
         title: String(s.title || resolvedTitle),
-        airline: details.airline || details.trainNameNo || details.operatorName || '',
-        flightNumber: details.flightNumber || details.coachSeat || '',
+        airline: details.airline || details.trainNameNo || details.operatorName || prev?.airline || '',
+        flightNumber: details.flightNumber || details.coachSeat || prev?.flightNumber || '',
         pnr: refCode,
         vendorName: vName,
         vendorCost: vCost,
@@ -2189,44 +2209,46 @@ async function syncMicroServiceChildren(params: {
         sellingPrice: sPrice,
         paymentStatus,
         referenceCode: refCode,
-        serviceDate: s.serviceDate ? new Date(s.serviceDate) : firstDate,
+        serviceDate: s.serviceDate ? new Date(s.serviceDate) : (prev?.serviceDate || firstDate),
         ...commonMeta,
         legs: [
           {
-            from: details.from || details.pickup || '',
-            to: details.to || details.drop || '',
-            date: s.serviceDate ? new Date(s.serviceDate) : firstDate,
+            from: details.from || details.pickup || prevLeg.from || '',
+            to: details.to || details.drop || prevLeg.to || '',
+            date: s.serviceDate ? new Date(s.serviceDate) : (prevLeg.date || firstDate),
             tripDay: 'Day 1',
-            vehicleType: stype === 'flight' ? 'Flight' : stype === 'train' ? 'Train' : (details.vehicleType || details.transportMode || 'Cab'),
-            airline: details.airline || details.trainNameNo || details.operatorName || '',
-            flightNumber: details.flightNumber || '',
+            vehicleType: stype === 'flight' ? 'Flight' : stype === 'train' ? 'Train' : (details.vehicleType || details.transportMode || prevLeg.vehicleType || 'Cab'),
+            airline: details.airline || details.trainNameNo || details.operatorName || prevLeg.airline || '',
+            flightNumber: details.flightNumber || prevLeg.flightNumber || '',
             pnr: refCode,
-            departureTime: details.departureTime || details.pickupTime || '',
-            arrivalTime: details.arrivalTime || '',
-            driverName: details.driverName || '',
-            driverContact: details.driverContact || '',
-            vehicleNumber: details.vehicleNumber || '',
-            notes: details.inclusions || details.terminal || '',
+            departureTime: details.departureTime || details.pickupTime || prevLeg.departureTime || '',
+            arrivalTime: details.arrivalTime || prevLeg.arrivalTime || '',
+            driverName: details.driverName || prevLeg.driverName || '',
+            driverContact: details.driverContact || prevLeg.driverContact || '',
+            vehicleNumber: details.vehicleNumber || prevLeg.vehicleNumber || '',
+            notes: details.inclusions || details.terminal || prevLeg.notes || '',
           },
         ],
       });
       createdTransports.push(trDoc);
-      ensureVendorInDirectory({ vendorName: vName, type: inferVendorTypeFromTransport(mappedType) }).catch(console.error);
+      if (vName) {
+        ensureVendorInDirectory({ vendorName: vName, type: inferVendorTypeFromTransport(mappedType) }).catch(console.error);
+      }
     } else if (stype === 'hotel') {
-      const checkInDate = details.checkIn ? new Date(details.checkIn) : (s.serviceDate ? new Date(s.serviceDate) : firstDate);
+      const checkInDate = details.checkIn ? new Date(details.checkIn) : (s.serviceDate ? new Date(s.serviceDate) : (prev?.checkIn || firstDate));
       const checkOutDate = details.checkOut
         ? new Date(details.checkOut)
-        : new Date(checkInDate.getTime() + Math.max(1, Number(details.nights) || 1) * 24 * 60 * 60 * 1000);
+        : (prev?.checkOut || new Date(checkInDate.getTime() + Math.max(1, Number(details.nights) || 1) * 24 * 60 * 60 * 1000));
       const accDoc = await OperationAccommodation.create({
         operation: operationId,
         type: 'hotel',
-        name: details.hotelName || String(s.title || 'Hotel Stay'),
-        area: details.city || details.area || '',
-        roomCategory: details.roomCategory || details.roomCategories || 'Standard Room',
-        mealPlan: details.mealPlan || 'CP',
+        name: details.hotelName || String(s.title || prev?.name || 'Hotel Stay'),
+        area: details.city || details.area || prev?.area || '',
+        roomCategory: details.roomCategory || details.roomCategories || prev?.roomCategory || 'Standard Room',
+        mealPlan: details.mealPlan || prev?.mealPlan || 'CP',
         checkIn: isNaN(checkInDate.getTime()) ? firstDate : checkInDate,
         checkOut: isNaN(checkOutDate.getTime()) ? firstDate : checkOutDate,
-        rooms: Math.max(1, Number(details.rooms) || 1),
+        rooms: Math.max(1, Number(details.rooms ?? prev?.rooms) || 1),
         confirmationNumber: refCode,
         tripDay: 'Day 1',
         vendorName: vName,
@@ -2237,14 +2259,16 @@ async function syncMicroServiceChildren(params: {
         ...commonMeta,
       });
       createdAccommodations.push(accDoc);
-      ensureVendorInDirectory({ vendorName: vName, type: 'hotel' }).catch(console.error);
+      if (vName) {
+        ensureVendorInDirectory({ vendorName: vName, type: 'hotel' }).catch(console.error);
+      }
     } else {
       const actDoc = await OperationActivity.create({
         operation: operationId,
-        title: details.activityName || String(s.title || 'Activity'),
-        description: details.inclusions || '',
-        date: s.serviceDate ? new Date(s.serviceDate) : firstDate,
-        duration: details.slotTime || details.timeSlot || details.duration || '',
+        title: details.activityName || String(s.title || prev?.title || 'Activity'),
+        description: details.inclusions || prev?.description || '',
+        date: s.serviceDate ? new Date(s.serviceDate) : (prev?.date || firstDate),
+        duration: details.slotTime || details.timeSlot || details.duration || prev?.duration || '',
         tripDay: 'Day 1',
         vendorName: vName,
         vendorCost: vCost,
@@ -2255,7 +2279,9 @@ async function syncMicroServiceChildren(params: {
         ...commonMeta,
       });
       createdActivities.push(actDoc);
-      ensureVendorInDirectory({ vendorName: vName, type: 'activity' }).catch(console.error);
+      if (vName) {
+        ensureVendorInDirectory({ vendorName: vName, type: 'activity' }).catch(console.error);
+      }
     }
   }
 
@@ -2606,12 +2632,9 @@ export const updateMicroOperation = asyncHandler(async (req: Request, res: Respo
     OperationAccommodation.find({ operation: operation._id }).lean(),
     OperationActivity.find({ operation: operation._id }).lean(),
   ]);
-  const preservedVendorPayments: Record<string, { paidAmount: number; paymentStatus: string }> = {};
+  const preservedOpsMap: Record<string, any> = {};
   [...prevTr, ...prevAcc, ...prevAct].forEach((doc: any) => {
-    preservedVendorPayments[String(doc._id)] = {
-      paidAmount: Number(doc.paidAmount) || 0,
-      paymentStatus: doc.paymentStatus || 'pending',
-    };
+    preservedOpsMap[String(doc._id)] = doc;
   });
 
   await Promise.all([
@@ -2626,8 +2649,13 @@ export const updateMicroOperation = asyncHandler(async (req: Request, res: Respo
     resolvedTitle,
     paxCount,
     firstDate,
-    preservedVendorPayments,
+    preservedOpsMap,
   });
+
+  const computedTotalCost = [...createdTransports, ...createdAccommodations, ...createdActivities].reduce(
+    (sum: number, item: any) => sum + (Number(item.vendorCost) || 0),
+    0
+  );
 
   const existingMeta = (operation.microMeta as Record<string, any>) || {};
   operation.operationCategory = 'micro';
@@ -2655,12 +2683,12 @@ export const updateMicroOperation = asyncHandler(async (req: Request, res: Respo
     start: isNaN(firstDate.getTime()) ? new Date() : firstDate,
     end: isNaN(lastDateRaw?.getTime()) ? firstDate : lastDateRaw,
   };
-  operation.assignedTo = opsAssigneeId || undefined;
+  if (opsAssigneeId !== undefined) operation.assignedTo = opsAssigneeId || undefined;
   if (salespersonId) operation.salesperson = salespersonId;
   operation.sellingPrice = totalSelling;
-  operation.totalVendorCost = totalVendorCost;
-  operation.grossProfit = totalSelling - totalVendorCost;
-  operation.profitPercentage = totalSelling > 0 ? Math.round(((totalSelling - totalVendorCost) / totalSelling) * 100) : 0;
+  operation.totalVendorCost = computedTotalCost;
+  operation.grossProfit = totalSelling - computedTotalCost;
+  operation.profitPercentage = totalSelling > 0 ? Math.round(((totalSelling - computedTotalCost) / totalSelling) * 100) : 0;
   operation.notes = String(notes || '').trim();
   if (bookingMode === 'booking' && operation.status === 'planning') {
     operation.status = 'booked';
@@ -2670,9 +2698,9 @@ export const updateMicroOperation = asyncHandler(async (req: Request, res: Respo
     title: resolvedTitle,
     bookingMode,
     isQuote: bookingMode === 'quote',
-    placeOfSupply,
-    customerGstin: String(customerGstin || '').trim().toUpperCase() || undefined,
-    billingAddress: String(billingAddress || '').trim() || undefined,
+    ...(placeOfSupply ? { placeOfSupply } : {}),
+    ...(customerGstin ? { customerGstin: String(customerGstin).trim().toUpperCase() } : {}),
+    ...(billingAddress ? { billingAddress: String(billingAddress).trim() } : {}),
     travellers: cleanTravellers,
   };
   await operation.save();
