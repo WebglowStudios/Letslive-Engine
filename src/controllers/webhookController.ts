@@ -11,6 +11,7 @@ import { autoCreateOperationFromBooking, syncEnquiryOnBookingPaymentSuccess } fr
 import { sendBookingConfirmation, sendAdminNewBooking } from '../services/emailService.js';
 import { getRazorpay } from './paymentController.js';
 import { applySuccessfulBookingPayment } from '../utils/customBookingHelper.js';
+import { syncMicroOperationAndEnquiryOnPayment } from '../utils/installmentSyncHelper.js';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // POST /api/webhooks/razorpay
@@ -292,6 +293,12 @@ export async function razorpayWebhook(req: Request, res: Response): Promise<void
           if (updatedBooking.bookingStatus === 'pending') updatedBooking.bookingStatus = 'confirmed';
           await updatedBooking.save();
         }
+      } else if (claimedCp.operation) {
+        await syncMicroOperationAndEnquiryOnPayment({
+          operationId: claimedCp.operation,
+          creditedAmount,
+          razorpayPaymentId,
+        });
       }
 
       console.log(`[WEBHOOK] CustomerPayment ${customerPaymentId} credited ₹${creditedAmount}`);

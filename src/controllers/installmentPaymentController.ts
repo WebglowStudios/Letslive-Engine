@@ -7,6 +7,7 @@ import Operation from '../models/Operation.js';
 import Booking from '../models/Booking.js';
 import { getRazorpay } from './paymentController.js';
 import { env } from '../config/env.js';
+import { syncMicroOperationAndEnquiryOnPayment } from '../utils/installmentSyncHelper.js';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // GET /api/operations/payments/:paymentId/details
@@ -26,8 +27,11 @@ export const getInstallmentDetails = asyncHandler(async (req: Request, res: Resp
     destination?: string;
     package?: { name?: string };
     microMeta?: { title?: string };
-    customer?: { name: string; email: string; phone: string };
+    customer?: { name?: string; email?: string; phone?: string };
+    customers?: Array<{ name?: string; email?: string; phone?: string }>;
   };
+
+  const resolvedCustomer = op?.customers?.[0] || op?.customer;
 
   const resolvedPackageName =
     op?.microMeta?.title ||
@@ -37,20 +41,27 @@ export const getInstallmentDetails = asyncHandler(async (req: Request, res: Resp
     op?.operationId ||
     'Travel Booking';
 
-  const amountDue = payment.amount - payment.paidAmount;
+  const pendingFinanceAmount =
+    payment.financeStatus === 'pending_approval'
+      ? Math.max(0, Number(payment.financeDetails?.paidAmount) || 0)
+      : 0;
+  const amountDue = Math.max(0, (payment.amount || 0) - (payment.paidAmount || 0) - pendingFinanceAmount);
 
   res.status(200).json({
     status: 'success',
     data: {
       paymentId: payment._id,
       milestone: payment.milestone,
-      amountDue: amountDue > 0 ? amountDue : 0,
+      amountDue,
       totalAmount: payment.amount,
+      paidAmount: payment.paidAmount || 0,
+      pendingFinanceAmount,
+      financeStatus: payment.financeStatus || 'none',
       status: payment.status,
       packageName: resolvedPackageName,
-      customerName: op?.customer?.name,
-      customerEmail: op?.customer?.email,
-      customerPhone: op?.customer?.phone,
+      customerName: resolvedCustomer?.name,
+      customerEmail: resolvedCustomer?.email,
+      customerPhone: resolvedCustomer?.phone,
       keyId: env.RAZORPAY_KEY_ID,
     },
   });
@@ -63,9 +74,18 @@ export const createInstallmentOrder = asyncHandler(async (req: Request, res: Res
   const payment = await CustomerPayment.findById(req.params.paymentId);
   if (!payment) throw new AppError('Payment not found', 404);
 
-  const amountDue = payment.amount - payment.paidAmount;
+  const pendingFinanceAmount =
+    payment.financeStatus === 'pending_approval'
+      ? Math.max(0, Number(payment.financeDetails?.paidAmount) || 0)
+      : 0;
+  const amountDue = Math.max(0, (payment.amount || 0) - (payment.paidAmount || 0) - pendingFinanceAmount);
   if (amountDue <= 0) {
-    throw new AppError('This installment is already fully paid', 400);
+    throw new AppError(
+      pendingFinanceAmount > 0
+        ? 'Remaining balance is currently under verification by our accounts team'
+        : 'This installment is already fully paid',
+      400
+    );
   }
 
   const { customAmount } = req.body;
@@ -221,6 +241,12 @@ export const verifyInstallmentPayment = asyncHandler(async (req: Request, res: R
       if (updatedBooking.bookingStatus === 'pending') updatedBooking.bookingStatus = 'confirmed';
       await updatedBooking.save();
     }
+  } else if (claimedPayment.operation) {
+    await syncMicroOperationAndEnquiryOnPayment({
+      operationId: claimedPayment.operation,
+      creditedAmount: amountINR,
+      razorpayPaymentId: razorpay_payment_id,
+    });
   }
 
   res.status(200).json({ status: 'success', data: claimedPayment });

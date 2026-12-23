@@ -1702,28 +1702,47 @@ export const notifyCustomerPayment = asyncHandler(async (req: Request, res: Resp
   const payment = await CustomerPayment.findById(req.params.paymentId).populate('operation');
   if (!payment) throw new AppError('Payment not found', 404);
 
-  const operation = payment.operation as unknown as { 
-    customer: { email: string; name: string };
+  const operation = payment.operation as unknown as {
+    operationId?: string;
+    destination?: string;
+    microMeta?: { title?: string };
+    customer?: { email?: string; name?: string };
+    customers?: Array<{ email?: string; name?: string }>;
   };
 
-  if (!operation.customer.email) {
+  const customer = operation?.customers?.[0] || operation?.customer;
+  if (!customer?.email) {
     throw new AppError('No email address on file for this customer', 400);
   }
 
-  const balance = payment.amount - payment.paidAmount;
+  const balance = (payment.amount || 0) - (payment.paidAmount || 0);
   if (balance <= 0) {
     throw new AppError('This installment is already fully paid', 400);
   }
 
+  const clientWebsiteBase = process.env.CLIENT_URL || 'https://www.letslivetours.com';
+  const resolvedLink =
+    payment.paymentLink || `${clientWebsiteBase.replace(/\/$/, '')}/pay-installment/${payment._id}`;
+
+  if (!payment.paymentLink) {
+    payment.paymentLink = resolvedLink;
+    payment.paymentLinkEnabled = true;
+    await payment.save();
+  }
+
+  const tripTitle = operation?.microMeta?.title || operation?.destination || operation?.operationId;
+
   await sendPaymentReminder(
-    operation.customer.email,
-    operation.customer.name,
+    customer.email,
+    customer.name || 'Customer',
     payment.milestone || 'Installment',
     balance,
-    payment.dueDate
+    payment.dueDate,
+    resolvedLink,
+    tripTitle
   );
 
-  res.status(200).json({ status: 'success', message: 'Payment reminder sent successfully' });
+  res.status(200).json({ status: 'success', message: 'Payment reminder sent successfully', data: { paymentLink: resolvedLink } });
 });
 
 // ─── FINANCE ───
@@ -2711,6 +2730,9 @@ export const updateMicroOperation = asyncHandler(async (req: Request, res: Respo
   if (bookingMode === 'booking' && operation.status === 'planning') {
     operation.status = 'booked';
   }
+  if (!operation.publicToken) {
+    operation.publicToken = crypto.randomBytes(16).toString('hex');
+  }
   operation.microMeta = {
     ...existingMeta,
     title: resolvedTitle,
@@ -2848,6 +2870,8 @@ export const getPublicMicroOperation = asyncHandler(async (req: Request, res: Re
         amount: cp.amount,
         paidAmount: cp.paidAmount,
         status: cp.status,
+        financeStatus: cp.financeStatus || 'none',
+        paymentMode: cp.paymentMode || '',
         dueDate: cp.dueDate,
         paidDate: cp.paidDate,
         paymentLink: cp.paymentLink,

@@ -504,7 +504,9 @@ export async function sendPaymentReminder(
   customerName: string,
   milestone: string,
   amount: number,
-  dueDate: Date | undefined
+  dueDate: Date | undefined,
+  paymentLink?: string,
+  tripTitle?: string
 ): Promise<void> {
   const formattedAmount = new Intl.NumberFormat('en-IN', {
     style: 'currency',
@@ -516,6 +518,10 @@ export async function sendPaymentReminder(
     ? new Date(dueDate).toLocaleDateString('en-IN', { day: 'numeric', month: 'long', year: 'numeric' })
     : 'immediately';
 
+  const tripLine = tripTitle
+    ? `<p style="margin:0 0 6px;font-size:14px;color:#888;">Booking: <strong style="color:#1a1a1a;">${tripTitle}</strong></p>`
+    : '';
+
   const html = wrapTemplate(`
     <p style="margin:0 0 16px;font-size:22px;font-weight:700;color:#1a1a1a;">Payment Reminder</p>
     <p style="margin:0 0 20px;font-size:15px;color:#444;line-height:1.7;">
@@ -526,6 +532,7 @@ export async function sendPaymentReminder(
     <table width="100%" cellpadding="0" cellspacing="0" style="background:#f8fafc;border:1px solid #e5e7eb;border-radius:12px;overflow:hidden;margin-bottom:24px;">
       <tr>
         <td style="padding:20px 24px;">
+          ${tripLine}
           <p style="margin:0 0 6px;font-size:14px;color:#888;">Milestone: <strong style="color:#1a1a1a;">${milestone}</strong></p>
           <p style="margin:0 0 6px;font-size:14px;color:#888;">Due Date: <strong style="color:#1a1a1a;">${formattedDate}</strong></p>
           <p style="margin:12px 0 0;font-size:15px;color:#888;">Amount Due: <strong style="font-size:20px;color:#004d5e;">${formattedAmount}</strong></p>
@@ -533,12 +540,14 @@ export async function sendPaymentReminder(
       </tr>
     </table>
 
-    <p style="margin:0 0 20px;font-size:14px;color:#666;line-height:1.6;">Please contact your trip coordinator to complete this payment.</p>
+    ${paymentLink ? ctaButton(`Pay ${formattedAmount} Online`, paymentLink) : ''}
+    ${paymentLink ? `<p style="margin:0 0 14px;font-size:12px;color:#666;word-break:break-all;">Direct payment link: <a href="${paymentLink}" style="color:#004d5e;">${paymentLink}</a></p>` : ''}
+    <p style="margin:0 0 20px;font-size:14px;color:#666;line-height:1.6;">Please complete this payment online using the button above or contact your trip coordinator for assistance.</p>
   `);
 
   await sendEmail({
     to: customerEmail,
-    subject: `Payment Reminder: ${milestone} — LetsLive Tours`,
+    subject: `Payment Reminder: ${milestone}${tripTitle ? ` — ${tripTitle}` : ''} — LetsLive Tours`,
     html,
   });
 }
