@@ -250,10 +250,10 @@ async function seedMicroTestData() {
       placeOfSupply: 'Maharashtra (27)',
       invoiceNumber: `INV-${mbId1.replace('MB-', '')}`,
       invoiceDate: isoDay(0),
-      heroImage: 'https://images.unsplash.com/photo-1436491865332-7a61a109cc05?w=1200&q=80',
+      heroImage: 'https://images.unsplash.com/photo-1436491865332-7a61a109cc05?w=1200&fm=jpg&q=80',
       galleryImages: [
-        'https://images.unsplash.com/photo-1555921015-5532091f6026?w=800&q=80',
-        'https://images.unsplash.com/photo-1528127269322-539801943592?w=800&q=80',
+        'https://images.unsplash.com/photo-1555921015-5532091f6026?w=800&fm=jpg&q=80',
+        'https://images.unsplash.com/photo-1528127269322-539801943592?w=800&fm=jpg&q=80',
       ],
       highlights: [
         'Choice of non-stop VietJet or full-service Air India / Vietnam Airlines',
@@ -389,7 +389,11 @@ async function seedMicroTestData() {
       placeOfSupply: 'Maharashtra (27)',
       invoiceNumber: `INV-${mbId2.replace('MB-', '')}`,
       invoiceDate: isoDay(0),
-      heroImage: 'https://images.unsplash.com/photo-1582719478250-c89cae4dc85b?w=1200&q=80',
+      heroImage: 'https://images.unsplash.com/photo-1582719478250-c89cae4dc85b?w=1200&fm=jpg&q=80',
+      galleryImages: [
+        'https://images.unsplash.com/photo-1512453979798-5ea266f8880c?w=800&fm=jpg&q=80',
+        'https://images.unsplash.com/photo-1566073771259-6a8506099945?w=800&fm=jpg&q=80',
+      ],
       highlights: ['5-Star twin-tower luxury in Business Bay', 'Complimentary shuttle to Dubai Mall & JBR Beach'],
       inclusions: ['4 Nights stay in Deluxe King Room', 'Daily international buffet breakfast (CP)'],
       exclusions: ['Dubai Tourism Dirham AED 20/night payable at check-in'],
@@ -441,8 +445,8 @@ async function seedMicroTestData() {
         { optionId: 'opt-2', isDefault: false, name: 'Atlantis, The Palm', rating: '5-Star Luxury', roomType: 'Ocean King Room', priceDifference: 35000, remark: 'Includes Aquaventure Waterpark & Lost Chambers' },
       ],
       images: [
-        'https://images.unsplash.com/photo-1566073771259-6a8506099945?w=800&q=80',
-        'https://images.unsplash.com/photo-1590490360182-c33d57733427?w=800&q=80',
+        'https://images.unsplash.com/photo-1566073771259-6a8506099945?w=800&fm=jpg&q=80',
+        'https://images.unsplash.com/photo-1590490360182-c33d57733427?w=800&fm=jpg&q=80',
       ],
     },
   });
@@ -506,7 +510,11 @@ async function seedMicroTestData() {
       placeOfSupply: 'Maharashtra (27)',
       invoiceNumber: `INV-${mbId3.replace('MB-', '')}`,
       invoiceDate: isoDay(0),
-      heroImage: 'https://images.unsplash.com/photo-1512343879784-a960bf40e7f2?w=1200&q=80',
+      heroImage: 'https://images.unsplash.com/photo-1512343879784-a960bf40e7f2?w=1200&fm=jpg&q=80',
+      galleryImages: [
+        'https://images.unsplash.com/photo-1507525428034-b723cf961d3e?w=800&fm=jpg&q=80',
+        'https://images.unsplash.com/photo-1544551763-46a013bb70d5?w=800&fm=jpg&q=80',
+      ],
       inclusions: ['3 Executive Chair train tickets', 'Grand Island scuba diving & boat lunch', 'Private Innova Crysta airport/station transfers'],
       travellers: [
         { id: 'T-1', name: 'Dummy Combo User', type: 'adult', age: 28, phone: enq3.phone },
@@ -576,7 +584,7 @@ async function seedMicroTestData() {
           { from: 'Calangute Resort', to: 'Fort Aguada & Chapora', stops: ['Baga Lane', 'Vagator Sunset Point'], transferType: 'Private Transfer', vehicleType: 'Innova Crysta' },
         ],
         detailPoints: ['Driver: Mahesh Naik (+91 98221 55432)', 'AC vehicle with fuel, tolls & state permit included'],
-        images: ['https://images.unsplash.com/photo-1549317661-bd82d8ce072f?w=800&q=80'],
+        images: ['https://images.unsplash.com/photo-1549317661-bd82d8ce072f?w=800&fm=jpg&q=80'],
       },
       legs: [{ from: 'Madgaon Station', to: 'Calangute Resort', date: inDays(5), tripDay: 'Day 1', vehicleType: 'Innova Crysta', driverName: 'Mahesh Naik', driverContact: '+91 98221 55432', vehicleNumber: 'GA-07-T-4412' }],
     },
@@ -610,12 +618,12 @@ async function seedMicroTestData() {
         {
           title: 'PADI Intro Scuba Dive at Grand Island',
           description: '25 min underwater guided dive with free GoPro video reel',
-          image: 'https://images.unsplash.com/photo-1544551763-46a013bb70d5?w=800&q=80',
+          image: 'https://images.unsplash.com/photo-1544551763-46a013bb70d5?w=800&fm=jpg&q=80',
         },
         {
           title: 'Dolphin Sightseeing & Island BBQ Lunch',
           description: 'Longtail boat cruise past Aguada & buffet lunch on beach',
-          image: 'https://images.unsplash.com/photo-1507525428034-b723cf961d3e?w=800&q=80',
+          image: 'https://images.unsplash.com/photo-1507525428034-b723cf961d3e?w=800&fm=jpg&q=80',
         },
       ],
       inclusionsList: ['All scuba gear & instructor briefing', 'GoPro underwater video', 'Chilled beverages & buffet lunch'],
@@ -671,6 +679,11 @@ async function seedMicroTestData() {
       placeOfSupply: 'Maharashtra (27)',
       invoiceNumber: `INV-${mbId4.replace('MB-', '')}`,
       invoiceDate: isoDay(-6),
+      heroImage: 'https://images.unsplash.com/photo-1514282401047-d79a71a590e8?w=1200&fm=jpg&q=80',
+      galleryImages: [
+        'https://images.unsplash.com/photo-1507525428034-b723cf961d3e?w=800&fm=jpg&q=80',
+        'https://images.unsplash.com/photo-1544551763-46a013bb70d5?w=800&fm=jpg&q=80',
+      ],
       travellers: [
         { id: 'T-1', name: 'Dummy Ferry User', type: 'adult', age: 35, phone: '+91 98205 55005' },
         { id: 'T-2', name: 'Dummy Ferry Guest 2', type: 'adult', age: 33 },
@@ -705,6 +718,7 @@ async function seedMicroTestData() {
         { from: 'Havelock Jetty', to: 'Neil Island Jetty', stops: [], transferType: 'Ferry / Cruise', vehicleType: 'Makruzz Deluxe Class' },
       ],
       detailPoints: ['Deck P14, P15 confirmed', 'Report 45 mins prior at Haddo Jetty'],
+      images: ['https://images.unsplash.com/photo-1544551763-46a013bb70d5?w=800&fm=jpg&q=80'],
     },
     legs: [{ from: 'Haddo Jetty (Port Blair)', to: 'Havelock Jetty', date: inDays(-5), tripDay: 'Day 1', vehicleType: 'Makruzz Ferry', pnr: 'MKZ-77412-AND', departureTime: '08:00 AM', arrivalTime: '09:30 AM' }],
   });
@@ -733,7 +747,20 @@ async function seedMicroTestData() {
       date: isoDay(-4),
       timeSlot: '09:00 AM – 01:00 PM',
       ticketCode: 'ELP-SEA-209',
+      activityItems: [
+        {
+          title: 'Elephant Beach Guided Sea Walk',
+          description: 'Undersea coral walk with underwater photography included',
+          image: 'https://images.unsplash.com/photo-1544551763-46a013bb70d5?w=800&fm=jpg&q=80',
+        },
+        {
+          title: 'Radhanagar & Elephant Beach Reef Snorkeling',
+          description: 'Gear & instructor assistance included at Havelock jetty',
+          image: 'https://images.unsplash.com/photo-1514282401047-d79a71a590e8?w=800&fm=jpg&q=80',
+        },
+      ],
       inclusionsList: ['Speed boat transfer', 'Sea walk photos included', 'Life jackets & locker'],
+      images: ['https://images.unsplash.com/photo-1507525428034-b723cf961d3e?w=800&fm=jpg&q=80'],
     },
   });
 

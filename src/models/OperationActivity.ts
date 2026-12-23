@@ -26,6 +26,7 @@ export interface IActivityTransfer {
 
 export interface IOperationActivity extends Document {
   operation: mongoose.Types.ObjectId;
+  serviceCategory?: 'activity' | 'visa' | 'insurance' | 'other';
   title: string;
   description: string;
   date?: Date;
@@ -86,6 +87,7 @@ const activityTransferSchema = new Schema<IActivityTransfer>(
 const operationActivitySchema = new Schema<IOperationActivity>(
   {
     operation: { type: Schema.Types.ObjectId, ref: 'Operation', required: true, index: true },
+    serviceCategory: { type: String, enum: ['activity', 'visa', 'insurance', 'other'], default: 'activity' },
     title: { type: String, default: '' },
     description: { type: String, default: '' },
     date: { type: Date },

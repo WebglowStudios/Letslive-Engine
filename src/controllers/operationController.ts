@@ -2282,12 +2282,41 @@ async function syncMicroServiceChildren(params: {
         ensureVendorInDirectory({ vendorName: vName, type: 'hotel' }).catch(console.error);
       }
     } else {
+      const normalizedActCat = (['visa', 'insurance', 'other'].includes(stype) ? stype : 'activity') as
+        | 'activity'
+        | 'visa'
+        | 'insurance'
+        | 'other';
+      const fallbackActTitle =
+        normalizedActCat === 'visa'
+          ? `${details.country || 'International'} ${details.visaType || 'Visa Assistance'}`.trim()
+          : normalizedActCat === 'insurance'
+            ? `${details.insurer || 'Travel'} Insurance${details.coverageAmount ? ` (${details.coverageAmount})` : ''}`.trim()
+            : normalizedActCat === 'other'
+              ? String(details.serviceName || details.serviceCategoryLabel || s.title || prev?.title || 'Agency Service').trim()
+              : String(details.activityName || s.title || prev?.title || 'Activity').trim();
+      const fallbackDesc =
+        details.inclusions ||
+        (Array.isArray(details.checklist) ? details.checklist.join(' · ') : '') ||
+        (Array.isArray(details.benefits) ? details.benefits.join(' · ') : '') ||
+        (Array.isArray(details.deliverables) ? details.deliverables.join(' · ') : '') ||
+        (Array.isArray(details.inclusionsList) ? details.inclusionsList.join(' · ') : '') ||
+        prev?.description ||
+        '';
       const actDoc = await OperationActivity.create({
         operation: operationId,
-        title: details.activityName || String(s.title || prev?.title || 'Activity'),
-        description: details.inclusions || prev?.description || '',
+        serviceCategory: normalizedActCat,
+        title: String(s.title || fallbackActTitle),
+        description: fallbackDesc,
         date: s.serviceDate ? new Date(s.serviceDate) : (prev?.date || firstDate),
-        duration: details.slotTime || details.timeSlot || details.duration || prev?.duration || '',
+        duration:
+          details.slotTime ||
+          details.timeSlot ||
+          details.processingTime ||
+          details.validity ||
+          details.duration ||
+          prev?.duration ||
+          '',
         tripDay: 'Day 1',
         vendorName: vName,
         vendorCost: vCost,
@@ -2296,10 +2325,17 @@ async function syncMicroServiceChildren(params: {
         paymentStatus,
         referenceCode: refCode,
         ...commonMeta,
+        details: {
+          ...details,
+          microServiceType: normalizedActCat,
+        },
       });
       createdActivities.push(actDoc);
       if (vName) {
-        ensureVendorInDirectory({ vendorName: vName, type: 'activity' }).catch(console.error);
+        ensureVendorInDirectory({
+          vendorName: vName,
+          type: normalizedActCat === 'activity' ? 'activity' : 'mixed',
+        }).catch(console.error);
       }
     }
   }
@@ -2361,14 +2397,14 @@ export const createMicroOperation = asyncHandler(async (req: Request, res: Respo
     new Set(
       services
         .map((s: any) => String(s.serviceType || '').toLowerCase())
-        .filter((t: string) => ['flight', 'hotel', 'train', 'activity', 'cab'].includes(t))
+        .filter((t: string) => ['flight', 'hotel', 'train', 'activity', 'cab', 'visa', 'insurance', 'other'].includes(t))
     )
   );
 
   const firstSvc = services[0] || {};
   const firstDate = firstSvc.serviceDate ? new Date(firstSvc.serviceDate) : new Date();
   const lastDateRaw = services
-    .map((s: any) => (s.details?.checkOut || s.serviceDate ? new Date(s.details?.checkOut || s.serviceDate) : firstDate))
+    .map((s: any) => (s.details?.checkOut || s.details?.endDate || s.serviceDate ? new Date(s.details?.checkOut || s.details?.endDate || s.serviceDate) : firstDate))
     .sort((a: Date, b: Date) => b.getTime() - a.getTime())[0];
 
   const totalSelling = services.reduce((sum: number, s: any) => sum + (Number(s.sellingPrice) || 0), 0);
@@ -2380,6 +2416,9 @@ export const createMicroOperation = asyncHandler(async (req: Request, res: Respo
     train: 'Train',
     activity: 'Activity',
     cab: 'Transport',
+    visa: 'Visa Assistance',
+    insurance: 'Travel Insurance',
+    other: 'Agency Service',
   };
   const resolvedTitle =
     String(bookingTitle || '').trim() ||
@@ -2388,7 +2427,7 @@ export const createMicroOperation = asyncHandler(async (req: Request, res: Respo
       : String(firstSvc.title || `${serviceLabels[firstSvc.serviceType] || 'Micro'} Service`));
 
   const resolvedDestination =
-    String(firstSvc.details?.city || firstSvc.details?.to || firstSvc.details?.drop || resolvedTitle).trim();
+    String(firstSvc.details?.city || firstSvc.details?.country || firstSvc.details?.region || firstSvc.details?.to || firstSvc.details?.drop || resolvedTitle).trim();
 
   const operationId = await getNextMicroOperationId();
   const publicToken = crypto.randomBytes(16).toString('hex');
@@ -2476,7 +2515,11 @@ export const createMicroOperation = asyncHandler(async (req: Request, res: Respo
           ? 'flight'
           : uniqueServiceTypes.length === 1 && uniqueServiceTypes[0] === 'hotel'
             ? 'hotel'
-            : 'all',
+            : uniqueServiceTypes.length === 1 && uniqueServiceTypes[0] === 'visa'
+              ? 'visa'
+              : uniqueServiceTypes.length === 1 && uniqueServiceTypes[0] === 'insurance'
+                ? 'insurance'
+                : 'all',
         amount: paidNum,
         paidAmount: 0,
         status: 'upcoming',
@@ -2636,14 +2679,14 @@ export const updateMicroOperation = asyncHandler(async (req: Request, res: Respo
     new Set(
       services
         .map((s: any) => String(s.serviceType || '').toLowerCase())
-        .filter((t: string) => ['flight', 'hotel', 'train', 'activity', 'cab'].includes(t))
+        .filter((t: string) => ['flight', 'hotel', 'train', 'activity', 'cab', 'visa', 'insurance', 'other'].includes(t))
     )
   );
 
   const firstSvc = services[0] || {};
   const firstDate = firstSvc.serviceDate ? new Date(firstSvc.serviceDate) : (operation.travelDates?.start || new Date());
   const lastDateRaw = services
-    .map((s: any) => (s.details?.checkOut || s.serviceDate ? new Date(s.details?.checkOut || s.serviceDate) : firstDate))
+    .map((s: any) => (s.details?.checkOut || s.details?.endDate || s.serviceDate ? new Date(s.details?.checkOut || s.details?.endDate || s.serviceDate) : firstDate))
     .sort((a: Date, b: Date) => b.getTime() - a.getTime())[0];
 
   const totalSelling = services.reduce((sum: number, s: any) => sum + (Number(s.sellingPrice) || 0), 0);
@@ -2655,6 +2698,9 @@ export const updateMicroOperation = asyncHandler(async (req: Request, res: Respo
     train: 'Train',
     activity: 'Activity',
     cab: 'Transport',
+    visa: 'Visa Assistance',
+    insurance: 'Travel Insurance',
+    other: 'Agency Service',
   };
   const resolvedTitle =
     String(bookingTitle || '').trim() ||
@@ -2662,7 +2708,7 @@ export const updateMicroOperation = asyncHandler(async (req: Request, res: Respo
       ? `${uniqueServiceTypes.map((t) => serviceLabels[t] || t).join(' + ')} (${paxCount} Guests)`
       : String(firstSvc.title || `${serviceLabels[firstSvc.serviceType] || 'Micro'} Service`));
   const resolvedDestination =
-    String(firstSvc.details?.city || firstSvc.details?.to || firstSvc.details?.drop || resolvedTitle).trim();
+    String(firstSvc.details?.city || firstSvc.details?.country || firstSvc.details?.region || firstSvc.details?.to || firstSvc.details?.drop || resolvedTitle).trim();
 
   const [prevTr, prevAcc, prevAct] = await Promise.all([
     OperationTransport.find({ operation: operation._id }).lean(),
@@ -2855,6 +2901,7 @@ export const getPublicMicroOperation = asyncHandler(async (req: Request, res: Re
       })),
       activities: activities.map((act: any) => ({
         _id: act._id,
+        serviceCategory: act.serviceCategory || act.details?.microServiceType || 'activity',
         title: act.title,
         description: act.description,
         date: act.date,
