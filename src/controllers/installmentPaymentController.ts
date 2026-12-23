@@ -246,6 +246,7 @@ export const verifyInstallmentPayment = asyncHandler(async (req: Request, res: R
       operationId: claimedPayment.operation,
       creditedAmount: amountINR,
       razorpayPaymentId: razorpay_payment_id,
+      milestone: claimedPayment.milestone,
     });
   }
 

@@ -214,6 +214,19 @@ export const processApproval = asyncHandler(async (req: Request, res: Response) 
     const op = await Operation.findById(payment.operation);
     if (op) {
       if (action === 'approve' && difference !== 0) {
+        if (!Array.isArray((op as any).paymentHistory)) {
+          (op as any).paymentHistory = [];
+        }
+        (op as any).paymentHistory.push({
+          amount: difference,
+          method: payment.paymentMode || 'Unknown',
+          transactionId: payment.transactionId || '',
+          date: payment.paidDate || new Date(),
+          status: 'paid',
+          milestone: payment.milestone || '',
+        });
+        op.markModified('paymentHistory');
+
         const booking = await Booking.findById(payment.booking);
         if (booking) {
           booking.paidAmount += difference;
@@ -233,33 +246,100 @@ export const processApproval = asyncHandler(async (req: Request, res: Response) 
           });
           await booking.save();
         }
+        if (op.operationCategory !== 'micro') {
+          await op.save();
+        }
       }
-      if (action === 'approve' && op.operationCategory === 'micro' && op.enquiry) {
+      if (action === 'approve' && op.operationCategory === 'micro') {
+        if (op.status === 'planning') {
+          op.status = 'booked';
+        }
+        if (op.microMeta) {
+          op.microMeta = {
+            ...(op.microMeta as Record<string, any>),
+            bookingMode: 'booking',
+            isQuote: false,
+            pendingFinanceApproval: false,
+          };
+          op.markModified('microMeta');
+        }
+        await op.save();
+        if (op.enquiry) {
+          const staffName = req.user ? `${req.user.firstName} ${req.user.lastName}` : 'Finance';
+          await Enquiry.findByIdAndUpdate(op.enquiry, {
+            status: 'converted',
+            conversionValue: op.sellingPrice,
+            unifiedBookingId: op.operationId,
+            $push: {
+              notes: {
+                text: `Finance approved offline payment of ₹${payment.paidAmount.toLocaleString('en-IN')} for Micro Booking #${op.operationId}.`,
+                date: new Date(),
+                by: req.user!._id,
+              },
+              timeline: {
+                type: 'converted',
+                title: `Micro Booking #${op.operationId} Payment Approved`,
+                description: `Finance approved payment of ₹${payment.paidAmount.toLocaleString('en-IN')}.`,
+                by: req.user!._id,
+                byName: staffName,
+                date: new Date(),
+                meta: { operationId: op._id, operationCode: op.operationId, paidAmount: payment.paidAmount },
+              },
+            },
+          });
+        }
+      } else if (action === 'reject' && op.operationCategory === 'micro') {
+        const rejectedAmt = payment.financeDetails?.paidAmount ?? payment.amount ?? 0;
         const staffName = req.user ? `${req.user.firstName} ${req.user.lastName}` : 'Finance';
-        await Enquiry.findByIdAndUpdate(op.enquiry, {
-          status: 'converted',
-          conversionValue: op.sellingPrice,
-          unifiedBookingId: op.operationId,
-          $push: {
-            notes: {
-              text: `Finance approved offline payment of ₹${payment.paidAmount.toLocaleString('en-IN')} for Micro Booking #${op.operationId}.`,
-              date: new Date(),
-              by: req.user!._id,
-            },
-            timeline: {
-              type: 'converted',
-              title: `Micro Booking #${op.operationId} Payment Approved`,
-              description: `Finance approved payment of ₹${payment.paidAmount.toLocaleString('en-IN')}.`,
-              by: req.user!._id,
-              byName: staffName,
-              date: new Date(),
-              meta: { operationId: op._id, operationCode: op.operationId, paidAmount: payment.paidAmount },
-            },
-          },
+        const otherApprovedExists = await CustomerPayment.exists({
+          operation: op._id,
+          _id: { $ne: payment._id },
+          $or: [{ paidAmount: { $gt: 0 } }, { financeStatus: 'approved' }],
         });
-      }
-      if (action === 'approve' && op.operationCategory === 'micro' && op.status === 'planning') {
-        op.status = 'booked';
+        if (!otherApprovedExists && op.status === 'planning') {
+          op.status = 'cancelled';
+        }
+        if (op.microMeta) {
+          op.microMeta = {
+            ...(op.microMeta as Record<string, any>),
+            pendingFinanceApproval: false,
+          };
+          op.markModified('microMeta');
+        }
+        if (op.enquiry) {
+          const [otherBookingOnEnq, otherConfirmedMicro] = await Promise.all([
+            Booking.exists({
+              enquiry: op.enquiry,
+              bookingStatus: { $in: ['confirmed', 'staff-confirmed', 'vendor-confirmed', 'completed', 'in-progress'] },
+            }),
+            Operation.exists({
+              enquiry: op.enquiry,
+              operationCategory: 'micro',
+              _id: { $ne: op._id },
+              status: { $in: ['booked', 'vendor-confirmed', 'in-progress', 'completed'] },
+            }),
+          ]);
+          const hasOtherConverted = Boolean(otherApprovedExists || otherBookingOnEnq || otherConfirmedMicro);
+          await Enquiry.findByIdAndUpdate(op.enquiry, {
+            ...(!hasOtherConverted ? { status: 'in-progress', $unset: { conversionValue: 1 } } : {}),
+            $push: {
+              notes: {
+                text: `Finance disapproved offline payment of ₹${Number(rejectedAmt).toLocaleString('en-IN')} for Micro Booking #${op.operationId}.`,
+                date: new Date(),
+                by: req.user!._id,
+              },
+              timeline: {
+                type: 'status_change',
+                title: `Finance Disapproved Micro Booking #${op.operationId} Payment`,
+                description: `Finance rejected payment of ₹${Number(rejectedAmt).toLocaleString('en-IN')}.${!otherApprovedExists ? ' Micro booking cancelled.' : ''}`,
+                by: req.user!._id,
+                byName: staffName,
+                date: new Date(),
+                meta: { operationId: op._id, operationCode: op.operationId, rejectedAmount: rejectedAmt },
+              },
+            },
+          });
+        }
       }
       await op.save();
     }

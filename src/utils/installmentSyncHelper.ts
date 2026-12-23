@@ -7,21 +7,46 @@ interface SyncMicroPaymentInput {
   operationId?: mongoose.Types.ObjectId | string | null;
   creditedAmount: number;
   razorpayPaymentId: string;
+  milestone?: string;
 }
 
 /**
  * Promotes a Micro Operation from quote/planning to booked when online Razorpay payment succeeds,
- * converts its linked Enquiry idempotently, and dispatches confirmation emails on initial booking conversion.
+ * records the paymentHistory transaction idempotently, converts its linked Enquiry idempotently,
+ * and dispatches confirmation emails on initial booking conversion.
  */
 export async function syncMicroOperationAndEnquiryOnPayment({
   operationId,
   creditedAmount,
   razorpayPaymentId,
+  milestone,
 }: SyncMicroPaymentInput): Promise<void> {
   if (!operationId || creditedAmount <= 0) return;
 
   const op = await Operation.findById(operationId);
-  if (!op || op.operationCategory !== 'micro') return;
+  if (!op) return;
+
+  // Idempotently log online Razorpay transaction on Operation.paymentHistory
+  await Operation.updateOne(
+    {
+      _id: op._id,
+      'paymentHistory.transactionId': { $ne: razorpayPaymentId },
+    },
+    {
+      $push: {
+        paymentHistory: {
+          amount: creditedAmount,
+          method: 'razorpay',
+          transactionId: razorpayPaymentId,
+          date: new Date(),
+          status: 'paid',
+          milestone: milestone || '',
+        },
+      },
+    }
+  );
+
+  if (op.operationCategory !== 'micro') return;
 
   const wasPlanningOrQuote =
     op.status === 'planning' ||

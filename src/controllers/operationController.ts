@@ -368,7 +368,29 @@ export const getOperationById = asyncHandler(async (req: Request, res: Response)
     profitPercentage,
   };
 
-  res.status(200).json({ status: 'success', data: { operation: operationWithLiveData, transports, accommodations, activities, vendorPayments, customerPayments } });
+  const hydratedTransports = transports.map((tr: any) => {
+    const obj = tr.toObject ? tr.toObject() : { ...tr };
+    const det = obj.details || {};
+    const [schedDep, schedArr] = String(det.schedule || '')
+      .split(/\s*(?:→|->)\s*/)
+      .map((x: string) => x.trim());
+    const fallbackDep = String(det.departureTime || det.departure || det.pickupTime || schedDep || '').trim();
+    const fallbackArr = String(det.arrivalTime || det.arrival || schedArr || '').trim();
+    if (Array.isArray(obj.legs) && obj.legs.length > 0 && (fallbackDep || fallbackArr)) {
+      obj.legs = obj.legs.map((leg: any, lIdx: number) =>
+        lIdx === 0
+          ? {
+              ...leg,
+              departureTime: leg.departureTime || fallbackDep,
+              arrivalTime: leg.arrivalTime || fallbackArr,
+            }
+          : leg
+      );
+    }
+    return obj;
+  });
+
+  res.status(200).json({ status: 'success', data: { operation: operationWithLiveData, transports: hydratedTransports, accommodations, activities, vendorPayments, customerPayments } });
 
 });
 
@@ -589,12 +611,11 @@ export const recalculateOperation = asyncHandler(async (req: Request, res: Respo
   const customOrPkgFlight = customFlightRaw !== undefined
     ? Math.round((customFlightRaw || 0) * compMultiplier)
     : (pkgTransportUnit * unitMultiplier);
-  // Customer Flight/Train Charge comes from customer quotes/payments — never let transport vendor/item entries undercut billed flight charges
-  const computedFlight = isFlightManualOverride
+  // Customer Flight/Train Charge comes from customer quotes/payments/itemized transports — never let transport vendor entries undercut billed flight charges
+  const baseFlight = Math.max(customOrPkgFlight, transportSelling);
+  let computedFlight = isFlightManualOverride
     ? customOrPkgFlight
-    : flightMilestonesTotal > 0
-      ? Math.max(customOrPkgFlight, flightMilestonesTotal)
-      : (customOrPkgFlight > 0 ? customOrPkgFlight : transportSelling);
+    : Math.max(baseFlight, flightMilestonesTotal);
 
   const hotelSelling = accommodations.reduce((s, a) => s + (a.sellingPrice || 0), 0);
   const baseHotel = hotelSelling > 0
@@ -658,6 +679,31 @@ export const recalculateOperation = asyncHandler(async (req: Request, res: Respo
   const computedInsurance = (operation as any).customPricing?.insurancePrice ?? operation.insuranceCost ?? 0;
   const miscChargesSum = ((operation as any).miscCharges || []).reduce((s: number, c: any) => s + (c.amount || 0), 0);
   const computedMisc = operation.miscTotal || miscChargesSum;
+
+  const isMicroOp = (operation as any).operationCategory === 'micro';
+  const microTypes: string[] = Array.isArray((operation as any).microServiceTypes) ? (operation as any).microServiceTypes : [];
+  const hasHotelOrLandMilestones = hotelMilestonesTotal > 0 || landMilestonesTotal > 0;
+  const pkgHasNonTransportIncluded = Boolean(pkg && (pkg.hotelsIncluded || pkg.transfersIncluded || pkg.activitiesIncluded));
+  const microHasNonTransport = microTypes.some((t) => ['hotel', 'activity', 'visa', 'insurance', 'other'].includes(t));
+  const isTransportOnlyOp =
+    transports.length > 0 &&
+    accommodations.length === 0 &&
+    activities.length === 0 &&
+    ((operation as any).customPricing?.hotelPrice ?? 0) === 0 &&
+    ((operation as any).customPricing?.landPrice ?? 0) === 0 &&
+    ((pkg?.hotelPrice || 0) === 0) &&
+    rawLand === 0 &&
+    !hasHotelOrLandMilestones &&
+    (!isMicroOp ? !pkgHasNonTransportIncluded : !microHasNonTransport);
+
+  if (!isFlightManualOverride && isTransportOnlyOp) {
+    const refSelling = Math.max(totalCustomerBilled, operation.sellingPrice || 0);
+    if (refSelling > 0) {
+      computedFlight = Math.max(computedFlight, Math.max(0, refSelling - computedVisa - computedInsurance - computedMisc));
+    }
+    computedHotel = 0;
+    computedLand = 0;
+  }
 
   const cpObj = (operation as any).customPricing || {};
   const hasExplicitComponentRatesOrItems =
@@ -1436,6 +1482,21 @@ export const deleteVendorPayment = asyncHandler(async (req: Request, res: Respon
 
 export const addCustomerPayment = asyncHandler(async (req: Request, res: Response) => {
   const payment = await CustomerPayment.create({ ...req.body, operation: req.params.id });
+  const initialPaid = Number(payment.paidAmount) || 0;
+  if (initialPaid > 0 && req.params.id && payment.financeStatus !== 'pending_approval') {
+    await Operation.findByIdAndUpdate(req.params.id, {
+      $push: {
+        paymentHistory: {
+          amount: initialPaid,
+          method: payment.paymentMode || 'Payment',
+          transactionId: payment.transactionId || '',
+          date: payment.paidDate || new Date(),
+          status: 'paid',
+          milestone: payment.milestone || '',
+        },
+      },
+    });
+  }
   res.status(201).json({ status: 'success', data: payment });
 });
 
@@ -1590,6 +1651,8 @@ export const updateCustomerPayment = asyncHandler(async (req: Request, res: Resp
   // Apply non-destructive metadata updates (milestone, amount, dueDate, paymentLink, etc.)
   Object.assign(payment, rest);
 
+  const prevPaid = Number(payment.paidAmount) || 0;
+
   if (!isStaleZeroOverwrite) {
     if (transactionId !== undefined) payment.transactionId = transactionId;
     if (paymentMode !== undefined) payment.paymentMode = paymentMode;
@@ -1615,6 +1678,22 @@ export const updateCustomerPayment = asyncHandler(async (req: Request, res: Resp
   }
 
   await payment.save(); // pre('save') hook recalculates status
+
+  const paidDelta = (Number(payment.paidAmount) || 0) - prevPaid;
+  if (!isStaleZeroOverwrite && !financeDetails && paidDelta > 0 && payment.operation) {
+    await Operation.findByIdAndUpdate(payment.operation, {
+      $push: {
+        paymentHistory: {
+          amount: paidDelta,
+          method: payment.paymentMode || 'Payment',
+          transactionId: payment.transactionId || '',
+          date: payment.paidDate || new Date(),
+          status: 'paid',
+          milestone: payment.milestone || '',
+        },
+      },
+    });
+  }
 
   res.status(200).json({ status: 'success', data: payment });
 });
@@ -2218,6 +2297,39 @@ async function syncMicroServiceChildren(params: {
               : 'road')
         : stype;
       const prevLeg = prev?.legs?.[0] || {};
+      const [schedDep, schedArr] = String(details.schedule || '')
+        .split(/\s*(?:→|->)\s*/)
+        .map((x: string) => x.trim());
+      const resolvedDeparture = String(
+        details.departureTime || details.departure || details.pickupTime || schedDep || prevLeg.departureTime || ''
+      ).trim();
+      const resolvedArrival = String(
+        details.arrivalTime || details.arrival || schedArr || prevLeg.arrivalTime || ''
+      ).trim();
+
+      const rawLegs = stype === 'cab' && Array.isArray(details.legs) && details.legs.length > 0
+        ? details.legs
+        : [{}];
+
+      const builtLegs = rawLegs.map((rawLeg: any, lIdx: number) => {
+        const prevItemLeg = prev?.legs?.[lIdx] || prevLeg;
+        return {
+          from: rawLeg.from || (lIdx === 0 ? (details.from || details.pickup) : '') || prevItemLeg.from || '',
+          to: rawLeg.to || (lIdx === 0 ? (details.to || details.drop) : '') || prevItemLeg.to || '',
+          date: s.serviceDate ? new Date(s.serviceDate) : (prevItemLeg.date || firstDate),
+          tripDay: `Day ${lIdx + 1}`,
+          vehicleType: stype === 'flight' ? 'Flight' : stype === 'train' ? 'Train' : (rawLeg.vehicleType || details.vehicleType || rawLeg.transferType || details.transportMode || prevItemLeg.vehicleType || 'Cab'),
+          airline: details.airline || details.trainNameNo || details.operatorName || prevItemLeg.airline || '',
+          flightNumber: details.flightNumber || prevItemLeg.flightNumber || '',
+          pnr: refCode,
+          departureTime: rawLeg.departureTime || rawLeg.departure || (lIdx === 0 ? resolvedDeparture : '') || prevItemLeg.departureTime || '',
+          arrivalTime: rawLeg.arrivalTime || rawLeg.arrival || (lIdx === 0 ? resolvedArrival : '') || prevItemLeg.arrivalTime || '',
+          driverName: rawLeg.driverName || details.driverName || prevItemLeg.driverName || '',
+          driverContact: rawLeg.driverContact || details.driverContact || prevItemLeg.driverContact || '',
+          vehicleNumber: rawLeg.vehicleNumber || details.vehicleNumber || prevItemLeg.vehicleNumber || '',
+          notes: (Array.isArray(rawLeg.stops) && rawLeg.stops.length > 0 ? `Stops: ${rawLeg.stops.join(', ')}` : '') || details.inclusions || details.terminal || prevItemLeg.notes || '',
+        };
+      });
 
       const trDoc = await OperationTransport.create({
         operation: operationId,
@@ -2234,24 +2346,7 @@ async function syncMicroServiceChildren(params: {
         referenceCode: refCode,
         serviceDate: s.serviceDate ? new Date(s.serviceDate) : (prev?.serviceDate || firstDate),
         ...commonMeta,
-        legs: [
-          {
-            from: details.from || details.pickup || prevLeg.from || '',
-            to: details.to || details.drop || prevLeg.to || '',
-            date: s.serviceDate ? new Date(s.serviceDate) : (prevLeg.date || firstDate),
-            tripDay: 'Day 1',
-            vehicleType: stype === 'flight' ? 'Flight' : stype === 'train' ? 'Train' : (details.vehicleType || details.transportMode || prevLeg.vehicleType || 'Cab'),
-            airline: details.airline || details.trainNameNo || details.operatorName || prevLeg.airline || '',
-            flightNumber: details.flightNumber || prevLeg.flightNumber || '',
-            pnr: refCode,
-            departureTime: details.departureTime || details.pickupTime || prevLeg.departureTime || '',
-            arrivalTime: details.arrivalTime || prevLeg.arrivalTime || '',
-            driverName: details.driverName || prevLeg.driverName || '',
-            driverContact: details.driverContact || prevLeg.driverContact || '',
-            vehicleNumber: details.vehicleNumber || prevLeg.vehicleNumber || '',
-            notes: details.inclusions || details.terminal || prevLeg.notes || '',
-          },
-        ],
+        legs: builtLegs,
       });
       createdTransports.push(trDoc);
       if (vName) {
@@ -2414,8 +2509,12 @@ export const createMicroOperation = asyncHandler(async (req: Request, res: Respo
     services = [],
     salespersonId,
     opsAssigneeId,
+    collectionMethod,
     paymentMode = 'Razorpay Link',
     initialPaid = 0,
+    transactionId = '',
+    paymentRemarks = '',
+    onlinePaymentAmount,
     placeOfSupply = 'Maharashtra (27)',
     customerGstin = '',
     billingAddress = '',
@@ -2485,7 +2584,21 @@ export const createMicroOperation = asyncHandler(async (req: Request, res: Respo
 
   const isQuote = bookingMode === 'quote';
   const paidNum = Math.min(totalSelling, Math.max(0, Number(initialPaid) || 0));
-  const isManualPayment = paymentMode !== 'Razorpay Link';
+  const isOnlineLink = !isQuote && (
+    collectionMethod === 'online_link' ||
+    (!collectionMethod && paymentMode === 'Razorpay Link' && paidNum <= 0)
+  );
+  const isOfflineConfirmed = !isQuote && !isOnlineLink;
+
+  if (isOfflineConfirmed && paidNum <= 0) {
+    throw new AppError(
+      'Confirmed Micro Bookings cannot be punched without payment details. Enter an offline payment amount (> ₹0) to send for Finance Approval, or choose Client Online Pay Link.',
+      400
+    );
+  }
+  if (isOnlineLink && onlinePaymentAmount !== undefined && Number(onlinePaymentAmount) > totalSelling && totalSelling > 0) {
+    throw new AppError('Requested online payment amount cannot exceed total selling amount.', 400);
+  }
 
   const resolvedPriceUnit = ['person', 'couple', 'group', 'family'].includes(String(priceUnit))
     ? (priceUnit as 'person' | 'couple' | 'group' | 'family')
@@ -2527,12 +2640,15 @@ export const createMicroOperation = asyncHandler(async (req: Request, res: Respo
     totalVendorCost,
     grossProfit: totalSelling - totalVendorCost,
     profitPercentage: totalSelling > 0 ? Math.round(((totalSelling - totalVendorCost) / totalSelling) * 100) : 0,
-    status: isQuote ? 'planning' : (paidNum > 0 && !isManualPayment ? 'booked' : 'planning'),
+    // Confirmed Micro Bookings stay in 'planning' until Finance approves offline payment or Client completes online payment
+    status: 'planning',
     notes: String(notes || '').trim(),
     microMeta: {
       title: resolvedTitle,
       bookingMode,
       isQuote,
+      collectionMethod: isQuote ? undefined : (isOnlineLink ? 'online_link' : 'offline'),
+      pendingFinanceApproval: isOfflineConfirmed && paidNum > 0,
       priceUnit: resolvedPriceUnit,
       isInternational: Boolean(isInternational),
       ...(String(panCard || cleanTravellers[0]?.panCard || '').trim()
@@ -2565,72 +2681,66 @@ export const createMicroOperation = asyncHandler(async (req: Request, res: Respo
   const createdPayments: any[] = [];
   const clientWebsiteBase = process.env.CLIENT_URL || 'https://www.letslivetours.com';
 
-  if (paidNum > 0) {
-    if (isManualPayment) {
-      // Offline / manual initial payment routes through Finance Approval just like regular Bookings & Ops
-      const cp = await CustomerPayment.create({
-        operation: operation._id,
-        milestone: paidNum >= totalSelling ? 'Full Payment' : 'Advance Deposit',
-        category: uniqueServiceTypes.length === 1 && ['flight', 'train', 'cab'].includes(uniqueServiceTypes[0])
-          ? 'flight'
-          : uniqueServiceTypes.length === 1 && uniqueServiceTypes[0] === 'hotel'
-            ? 'hotel'
-            : uniqueServiceTypes.length === 1 && uniqueServiceTypes[0] === 'visa'
-              ? 'visa'
-              : uniqueServiceTypes.length === 1 && uniqueServiceTypes[0] === 'insurance'
-                ? 'insurance'
-                : 'all',
-        amount: paidNum,
-        paidAmount: 0,
-        status: 'upcoming',
-        financeStatus: 'pending_approval',
+  const inferredMicroPayCategory: 'flight' | 'hotel' | 'land' | 'visa' | 'insurance' | 'all' =
+    uniqueServiceTypes.length > 0 && uniqueServiceTypes.every((t) => ['flight', 'train', 'cab'].includes(t))
+      ? 'flight'
+      : uniqueServiceTypes.length === 1 && uniqueServiceTypes[0] === 'hotel'
+        ? 'hotel'
+        : uniqueServiceTypes.length === 1 && uniqueServiceTypes[0] === 'visa'
+          ? 'visa'
+          : uniqueServiceTypes.length === 1 && uniqueServiceTypes[0] === 'insurance'
+            ? 'insurance'
+            : uniqueServiceTypes.length === 1 && uniqueServiceTypes[0] === 'activity'
+              ? 'land'
+              : 'all';
+
+  if (isOfflineConfirmed && paidNum > 0) {
+    // Offline / manual initial payment ALWAYS routes through Finance Approval just like regular Bookings
+    const cp = await CustomerPayment.create({
+      operation: operation._id,
+      milestone: paidNum >= totalSelling ? 'Full Payment' : 'Advance Deposit',
+      category: inferredMicroPayCategory,
+      amount: paidNum,
+      paidAmount: 0,
+      status: 'upcoming',
+      financeStatus: 'pending_approval',
+      requestedBy: req.user?._id,
+      financeDetails: {
+        paidAmount: paidNum,
+        mode: paymentMode || 'upi',
+        transactionId: String(transactionId || '').trim() || '-',
+        remarks: String(paymentRemarks || '').trim() || `Micro Booking ${operationId} offline payment — awaiting finance approval`,
         requestedBy: req.user?._id,
-        financeDetails: {
-          paidAmount: paidNum,
-          mode: paymentMode,
-          transactionId: String(req.body.transactionId || 'OFFLINE'),
-          remarks: `Micro Booking ${operationId} offline payment — awaiting finance approval`,
-          requestedBy: req.user?._id,
-        },
-        dueDate: new Date(),
-      });
-      createdPayments.push(cp);
-      if (totalSelling > paidNum) {
-        const remCp = await CustomerPayment.create({
-          operation: operation._id,
-          milestone: 'Balance Payment',
-          category: 'all',
-          amount: totalSelling - paidNum,
-          paidAmount: 0,
-          status: 'upcoming',
-          dueDate: firstDate,
-        });
-        remCp.paymentLink = `${clientWebsiteBase.replace(/\/$/, '')}/pay-installment/${remCp._id}`;
-        remCp.paymentLinkEnabled = true;
-        await remCp.save();
-        createdPayments.push(remCp);
-      }
-    } else {
-      const cp = await CustomerPayment.create({
+      },
+      dueDate: new Date(),
+    });
+    createdPayments.push(cp);
+    if (totalSelling > paidNum) {
+      const remCp = await CustomerPayment.create({
         operation: operation._id,
-        milestone: totalSelling > paidNum ? 'Advance Deposit' : 'Full Service Invoice',
-        category: 'all',
-        amount: totalSelling,
+        milestone: 'Balance Payment',
+        category: inferredMicroPayCategory,
+        amount: totalSelling - paidNum,
         paidAmount: 0,
         status: 'upcoming',
         dueDate: firstDate,
       });
-      cp.paymentLink = `${clientWebsiteBase.replace(/\/$/, '')}/pay-installment/${cp._id}`;
-      cp.paymentLinkEnabled = true;
-      await cp.save();
-      createdPayments.push(cp);
+      remCp.paymentLink = `${clientWebsiteBase.replace(/\/$/, '')}/pay-installment/${remCp._id}`;
+      remCp.paymentLinkEnabled = true;
+      await remCp.save();
+      createdPayments.push(remCp);
     }
   } else if (totalSelling > 0) {
+    const requestedOnlineAmt = isOnlineLink && Number(onlinePaymentAmount) > 0
+      ? Math.min(totalSelling, Math.max(1, Math.round(Number(onlinePaymentAmount))))
+      : totalSelling;
     const cp = await CustomerPayment.create({
       operation: operation._id,
-      milestone: isQuote ? 'Full Service Quote Payment' : 'Full Service Invoice',
-      category: 'all',
-      amount: totalSelling,
+      milestone: isQuote
+        ? 'Full Service Quote Payment'
+        : (requestedOnlineAmt < totalSelling ? 'Advance Online Deposit' : 'Full Service Invoice'),
+      category: inferredMicroPayCategory,
+      amount: requestedOnlineAmt,
       paidAmount: 0,
       status: 'upcoming',
       dueDate: firstDate,
@@ -2639,26 +2749,88 @@ export const createMicroOperation = asyncHandler(async (req: Request, res: Respo
     cp.paymentLinkEnabled = true;
     await cp.save();
     createdPayments.push(cp);
+
+    if (!isQuote && requestedOnlineAmt < totalSelling) {
+      const balCp = await CustomerPayment.create({
+        operation: operation._id,
+        milestone: 'Balance Payment',
+        category: inferredMicroPayCategory,
+        amount: totalSelling - requestedOnlineAmt,
+        paidAmount: 0,
+        status: 'upcoming',
+        dueDate: firstDate,
+      });
+      balCp.paymentLink = `${clientWebsiteBase.replace(/\/$/, '')}/pay-installment/${balCp._id}`;
+      balCp.paymentLinkEnabled = true;
+      await balCp.save();
+      createdPayments.push(balCp);
+    }
   }
 
   if (sourceEnquiryId) {
     const staffName = req.user ? `${req.user.firstName} ${req.user.lastName || ''}`.trim() : 'Sales';
-    await Enquiry.findByIdAndUpdate(sourceEnquiryId, {
-      status: isQuote ? 'whatsapp-sent' : 'converted',
-      conversionValue: totalSelling,
-      unifiedBookingId: operationId,
-      $push: {
-        timeline: {
-          type: isQuote ? 'system' : 'converted',
-          title: isQuote ? `Micro Quote ${operationId} created` : `Converted to Micro Booking ${operationId}`,
-          description: `${resolvedTitle} · ₹${totalSelling.toLocaleString('en-IN')}`,
-          by: req.user?._id,
-          byName: staffName,
-          date: new Date(),
-          meta: { operationId: operation._id, operationCode: operationId, totalSelling, isQuote },
+    const existingEnq = await Enquiry.findById(sourceEnquiryId).select('status').lean();
+    const isAlreadyConverted = existingEnq?.status === 'converted';
+
+    if (isQuote) {
+      await Enquiry.findByIdAndUpdate(sourceEnquiryId, {
+        ...(isAlreadyConverted ? {} : { status: 'whatsapp-sent' }),
+        $push: {
+          timeline: {
+            type: 'system',
+            title: `Micro Quote ${operationId} created`,
+            description: `${resolvedTitle} · ₹${totalSelling.toLocaleString('en-IN')}`,
+            by: req.user?._id,
+            byName: staffName,
+            date: new Date(),
+            meta: { operationId: operation._id, operationCode: operationId, totalSelling, isQuote: true },
+          },
         },
-      },
-    }).catch(console.error);
+      }).catch(console.error);
+    } else if (isOfflineConfirmed) {
+      // Do NOT mark Enquiry 'converted' until Finance approves!
+      await Enquiry.findByIdAndUpdate(sourceEnquiryId, {
+        ...(isAlreadyConverted ? {} : { status: 'negotiation' }),
+        $push: {
+          notes: {
+            text: `Micro Booking ${operationId} created by ${staffName}. Offline payment of ₹${paidNum.toLocaleString('en-IN')} (${paymentMode}) submitted for Finance Approval.`,
+            date: new Date(),
+            by: req.user?._id,
+          },
+          timeline: {
+            type: 'status_change',
+            title: `Micro Booking #${operationId} Created (Pending Finance)`,
+            description: `${resolvedTitle} · ₹${paidNum.toLocaleString('en-IN')} via ${paymentMode} awaiting finance approval before confirming.`,
+            by: req.user?._id,
+            byName: staffName,
+            date: new Date(),
+            meta: { operationId: operation._id, operationCode: operationId, totalSelling, paid: paidNum, mode: paymentMode, pendingApproval: true },
+          },
+        },
+      }).catch(console.error);
+    } else {
+      // Online pay link — do NOT mark Enquiry 'converted' until client pays online!
+      const reqAmt = createdPayments[0]?.amount || totalSelling;
+      await Enquiry.findByIdAndUpdate(sourceEnquiryId, {
+        ...(isAlreadyConverted ? {} : { status: 'whatsapp-sent' }),
+        $push: {
+          notes: {
+            text: `Micro Booking ${operationId} pay link generated by ${staffName} for ₹${reqAmt.toLocaleString('en-IN')} (Total: ₹${totalSelling.toLocaleString('en-IN')}). Awaiting client online payment.`,
+            date: new Date(),
+            by: req.user?._id,
+          },
+          timeline: {
+            type: 'status_change',
+            title: `Micro Booking #${operationId} — Client Pay Link Sent`,
+            description: `${resolvedTitle} · ₹${reqAmt.toLocaleString('en-IN')} requested online (Total ₹${totalSelling.toLocaleString('en-IN')}). Will confirm automatically once paid.`,
+            by: req.user?._id,
+            byName: staffName,
+            date: new Date(),
+            meta: { operationId: operation._id, operationCode: operationId, totalSelling, requestedAmount: reqAmt, onlinePayLink: true },
+          },
+        },
+      }).catch(console.error);
+    }
   }
 
   await logActivity({

@@ -298,6 +298,7 @@ export async function razorpayWebhook(req: Request, res: Response): Promise<void
           operationId: claimedCp.operation,
           creditedAmount,
           razorpayPaymentId,
+          milestone: claimedCp.milestone,
         });
       }
 

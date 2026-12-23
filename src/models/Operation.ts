@@ -59,6 +59,14 @@ export interface IOperation extends Document {
   microMeta?: Record<string, any>;
   voucherGenerated: boolean;
   taxInvoice?: Record<string, any>;
+  paymentHistory?: {
+    amount: number;
+    method: string;
+    transactionId: string;
+    date: Date;
+    status: string;
+    milestone?: string;
+  }[];
   advanceAllotments?: {
     flight?: number;
     hotel?: number;
@@ -148,6 +156,14 @@ export interface IOperation extends Document {
     microMeta: { type: Schema.Types.Mixed },
     voucherGenerated: { type: Boolean, default: false },
     taxInvoice: { type: Schema.Types.Mixed },
+    paymentHistory: [{
+      amount: { type: Number, required: true },
+      method: { type: String, default: '' },
+      transactionId: { type: String, default: '' },
+      date: { type: Date, default: Date.now },
+      status: { type: String, default: 'paid' },
+      milestone: { type: String, default: '' },
+    }],
     advanceAllotments: {
       flight: { type: Number, default: 0 },
       hotel: { type: Number, default: 0 },
