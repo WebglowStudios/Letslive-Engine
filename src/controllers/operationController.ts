@@ -396,6 +396,9 @@ export const updateOperation = asyncHandler(async (req: Request, res: Response) 
   if (req.body.miscCharges) {
     operation.miscTotal = (operation.miscCharges || []).reduce((s: number, c: any) => s + (c.amount || 0), 0);
   }
+  if (req.body.microMeta) {
+    operation.markModified('microMeta');
+  }
 
   const extraCosts = (operation.visaCost || 0) + (operation.insuranceCost || 0) + (operation.miscTotal || 0);
   const totalCost = (operation.totalVendorCost || 0) + extraCosts;
@@ -2344,6 +2347,59 @@ async function syncMicroServiceChildren(params: {
   return { createdTransports, createdAccommodations, createdActivities };
 }
 
+const sanitizeMicroTravellers = (
+  travellers: any[],
+  guestName?: string,
+  guestPhone = '',
+  guestEmail = '',
+  leadPanCard?: string
+) => {
+  const source =
+    Array.isArray(travellers) && travellers.length > 0
+      ? travellers
+      : [{ id: 'T-1', name: guestName || 'Lead Guest', type: 'adult', phone: guestPhone, email: guestEmail }];
+
+  return source.map((t: any, idx: number) => {
+    const rawGender = String(t.gender || '').trim().toLowerCase();
+    const gender = ['male', 'female', 'other'].includes(rawGender) ? rawGender : undefined;
+    const dobStr = t.dob ? String(t.dob).trim() : '';
+    let ageVal = t.age !== undefined && t.age !== '' && !isNaN(Number(t.age)) ? Number(t.age) : undefined;
+    if (ageVal === undefined && dobStr) {
+      const birth = new Date(dobStr);
+      if (!isNaN(birth.getTime())) {
+        const today = new Date();
+        let calc = today.getFullYear() - birth.getFullYear();
+        const m = today.getMonth() - birth.getMonth();
+        if (m < 0 || (m === 0 && today.getDate() < birth.getDate())) calc--;
+        if (calc >= 0) ageVal = calc;
+      }
+    }
+    const passportNum = String(t.passportNumber || t.idNumber || '').trim().toUpperCase() || undefined;
+    const rawPan = String(t.panCard || (idx === 0 ? leadPanCard || '' : '')).trim().toUpperCase() || undefined;
+    const cleanPhone = idx === 0
+      ? String(guestPhone || t.phone || '').trim()
+      : String(t.phone || '').trim() || undefined;
+    const cleanEmail = idx === 0
+      ? String(guestEmail || t.email || '').trim() || undefined
+      : String(t.email || '').trim() || undefined;
+
+    return {
+      id: String(t.id || `T-${idx + 1}`),
+      name: String(t.name || '').trim() || (idx === 0 ? (guestName || 'Lead Guest') : `Guest ${idx + 1}`),
+      type: (['adult', 'child', 'infant'].includes(String(t.type)) ? t.type : 'adult') as 'adult' | 'child' | 'infant',
+      ...(gender ? { gender } : {}),
+      ...(dobStr ? { dob: dobStr } : {}),
+      ...(ageVal !== undefined ? { age: ageVal } : {}),
+      ...(cleanPhone ? { phone: cleanPhone } : {}),
+      ...(cleanEmail ? { email: cleanEmail } : {}),
+      ...(rawPan ? { panCard: rawPan } : {}),
+      ...(passportNum ? { passportNumber: passportNum, idNumber: passportNum } : {}),
+      ...(t.passportExpiry ? { passportExpiry: String(t.passportExpiry).trim() } : {}),
+      ...(t.issuingCountry ? { issuingCountry: String(t.issuingCountry).trim() } : {}),
+    };
+  });
+};
+
 export const createMicroOperation = asyncHandler(async (req: Request, res: Response) => {
   const {
     bookingMode = 'booking',
@@ -2351,6 +2407,9 @@ export const createMicroOperation = asyncHandler(async (req: Request, res: Respo
     guestName,
     guestPhone = '',
     guestEmail = '',
+    isInternational = false,
+    panCard = '',
+    priceUnit = 'group',
     travellers = [],
     services = [],
     salespersonId,
@@ -2375,16 +2434,7 @@ export const createMicroOperation = asyncHandler(async (req: Request, res: Respo
     throw new AppError('Please add at least one service to create a micro booking/quote', 400);
   }
 
-  const cleanTravellers = (Array.isArray(travellers) && travellers.length > 0
-    ? travellers
-    : [{ name: guestName || 'Lead Guest', type: 'adult', phone: guestPhone }]
-  ).map((t: any, idx: number) => ({
-    name: String(t.name || '').trim() || (idx === 0 ? (guestName || 'Lead Guest') : `Guest ${idx + 1}`),
-    type: (['adult', 'child', 'infant'].includes(String(t.type)) ? t.type : 'adult') as 'adult' | 'child' | 'infant',
-    age: t.age !== undefined && t.age !== '' && !isNaN(Number(t.age)) ? Number(t.age) : undefined,
-    phone: idx === 0 ? (guestPhone || t.phone || '') : (t.phone || ''),
-    passportNumber: t.idNumber || t.passportNumber || undefined,
-  }));
+  const cleanTravellers = sanitizeMicroTravellers(travellers, guestName, guestPhone, guestEmail, panCard);
 
   const resolvedAdults = Math.max(1, cleanTravellers.filter((t: any) => t.type !== 'child' && t.type !== 'infant').length);
   const resolvedChildren = cleanTravellers.filter((t: any) => t.type === 'child').length;
@@ -2437,13 +2487,17 @@ export const createMicroOperation = asyncHandler(async (req: Request, res: Respo
   const paidNum = Math.min(totalSelling, Math.max(0, Number(initialPaid) || 0));
   const isManualPayment = paymentMode !== 'Razorpay Link';
 
+  const resolvedPriceUnit = ['person', 'couple', 'group', 'family'].includes(String(priceUnit))
+    ? (priceUnit as 'person' | 'couple' | 'group' | 'family')
+    : 'group';
+
   const operation = await Operation.create({
     operationId,
     operationCategory: 'micro',
     microServiceTypes: uniqueServiceTypes,
     publicToken,
     enquiry: sourceEnquiryId || undefined,
-    priceUnit: 'group',
+    priceUnit: resolvedPriceUnit,
     customer: {
       name: leadName,
       email: String(guestEmail || '').trim(),
@@ -2479,6 +2533,11 @@ export const createMicroOperation = asyncHandler(async (req: Request, res: Respo
       title: resolvedTitle,
       bookingMode,
       isQuote,
+      priceUnit: resolvedPriceUnit,
+      isInternational: Boolean(isInternational),
+      ...(String(panCard || cleanTravellers[0]?.panCard || '').trim()
+        ? { panCard: String(panCard || cleanTravellers[0]?.panCard || '').trim().toUpperCase() }
+        : {}),
       placeOfSupply,
       customerGstin: String(customerGstin || '').trim().toUpperCase() || undefined,
       billingAddress: String(billingAddress || '').trim() || undefined,
@@ -2636,6 +2695,9 @@ export const updateMicroOperation = asyncHandler(async (req: Request, res: Respo
     guestName,
     guestPhone = '',
     guestEmail = '',
+    isInternational,
+    panCard,
+    priceUnit,
     travellers = [],
     services = [],
     salespersonId,
@@ -2656,18 +2718,13 @@ export const updateMicroOperation = asyncHandler(async (req: Request, res: Respo
     throw new AppError('Please keep at least one service on the micro booking/quote', 400);
   }
 
-  const cleanTravellers = (Array.isArray(travellers) && travellers.length > 0
-    ? travellers
-    : [{ name: guestName || operation.customer?.name || 'Lead Guest', type: 'adult', phone: guestPhone }]
-  ).map((t: any, idx: number) => ({
-    id: t.id || `T-${idx + 1}`,
-    name: String(t.name || '').trim() || (idx === 0 ? (guestName || 'Lead Guest') : `Guest ${idx + 1}`),
-    type: (['adult', 'child', 'infant'].includes(String(t.type)) ? t.type : 'adult') as 'adult' | 'child' | 'infant',
-    age: t.age !== undefined && t.age !== '' && !isNaN(Number(t.age)) ? Number(t.age) : undefined,
-    phone: idx === 0 ? (guestPhone || t.phone || '') : (t.phone || ''),
-    idNumber: t.idNumber || t.passportNumber || undefined,
-    passportNumber: t.idNumber || t.passportNumber || undefined,
-  }));
+  const cleanTravellers = sanitizeMicroTravellers(
+    travellers,
+    guestName || operation.customer?.name,
+    guestPhone,
+    guestEmail,
+    panCard !== undefined ? panCard : (operation.microMeta as any)?.panCard
+  );
 
   const resolvedAdults = Math.max(1, cleanTravellers.filter((t: any) => t.type !== 'child' && t.type !== 'infant').length);
   const resolvedChildren = cleanTravellers.filter((t: any) => t.type === 'child').length;
@@ -2742,6 +2799,10 @@ export const updateMicroOperation = asyncHandler(async (req: Request, res: Respo
   );
 
   const existingMeta = (operation.microMeta as Record<string, any>) || {};
+  const resolvedPriceUnit = ['person', 'couple', 'group', 'family'].includes(String(priceUnit || ''))
+    ? (priceUnit as 'person' | 'couple' | 'group' | 'family')
+    : (operation.priceUnit || existingMeta.priceUnit || 'group');
+  operation.priceUnit = resolvedPriceUnit as any;
   operation.operationCategory = 'micro';
   operation.microServiceTypes = uniqueServiceTypes;
   operation.customer = {
@@ -2785,6 +2846,13 @@ export const updateMicroOperation = asyncHandler(async (req: Request, res: Respo
     title: resolvedTitle,
     bookingMode,
     isQuote: bookingMode === 'quote',
+    priceUnit: resolvedPriceUnit,
+    ...(isInternational !== undefined ? { isInternational: Boolean(isInternational) } : {}),
+    ...(panCard !== undefined
+      ? { panCard: String(panCard || '').trim().toUpperCase() || undefined }
+      : cleanTravellers[0]?.panCard
+        ? { panCard: cleanTravellers[0].panCard }
+        : {}),
     ...(placeOfSupply ? { placeOfSupply } : {}),
     ...(customerGstin ? { customerGstin: String(customerGstin).trim().toUpperCase() } : {}),
     ...(billingAddress ? { billingAddress: String(billingAddress).trim() } : {}),
@@ -2858,6 +2926,7 @@ export const getPublicMicroOperation = asyncHandler(async (req: Request, res: Re
         operationId: operation.operationId,
         operationCategory: operation.operationCategory || 'micro',
         microServiceTypes: operation.microServiceTypes || [],
+        priceUnit: operation.priceUnit || (operation.microMeta as any)?.priceUnit || 'group',
         customer: operation.customer,
         customers: operation.customers,
         destination: operation.destination,
