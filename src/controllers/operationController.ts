@@ -1088,6 +1088,7 @@ export const importFromItinerary = asyncHandler(async (req: Request, res: Respon
         title: defaultTitle,
         airline: carrierName,
         flightNumber: flightNo,
+        logoUrl: flight.logoUrl || '',
         pnr: flight.pnr || '',
         vendorName: '',
         vendorContact: '',

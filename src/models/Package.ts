@@ -90,6 +90,7 @@ export interface IFlight {
   date?: string;
   airline: string;       // airline name for flights, railway name for trains
   flightNumber: string;  // flight number for flights, train number for trains
+  logoUrl?: string;
   from: string;
   to: string;
   departure: string;
@@ -361,6 +362,7 @@ const packageSchema = new Schema<IPackage>(
         date: { type: String },
         airline: { type: String },
         flightNumber: { type: String },
+        logoUrl: { type: String },
         from: { type: String },
         to: { type: String },
         departure: { type: String },
