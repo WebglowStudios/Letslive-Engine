@@ -14,6 +14,7 @@ import {
   sendBookingLink,
 } from '../services/emailService.js';
 import Package from '../models/Package.js';
+import Booking from '../models/Booking.js';
 
 import { logActivity } from '../utils/logActivity.js';
 import ActivityLog from '../models/ActivityLog.js';
@@ -765,12 +766,23 @@ export const getAllEnquiries = asyncHandler(async (req: Request, res: Response) 
     total = count;
   }
 
-  // Ensure latest linked itinerary name is resolved for each enquiry in list
+  // Ensure latest linked itinerary name & all linked bookings/micro-bookings are resolved for each enquiry in list
   const enquiryIds = enquiries.map((e) => e._id);
-  const linkedPackages = await Package.find({ enquiryId: { $in: enquiryIds } })
-    .select('_id name enquiryId createdAt')
-    .sort({ createdAt: -1 })
-    .lean();
+  const [linkedPackages, linkedBookingsList, linkedMicroList] = await Promise.all([
+    Package.find({ enquiryId: { $in: enquiryIds } })
+      .select('_id name enquiryId createdAt')
+      .sort({ createdAt: -1 })
+      .lean(),
+    Booking.find({ enquiry: { $in: enquiryIds } })
+      .select('_id bookingId bookingStatus paymentStatus paymentFinanceStatus totalAmount paidAmount enquiry createdAt package')
+      .populate('package', 'name')
+      .sort({ createdAt: 1 })
+      .lean(),
+    Operation.find({ enquiry: { $in: enquiryIds }, operationCategory: 'micro' })
+      .select('_id operationId status sellingPrice enquiry createdAt microMeta destination')
+      .sort({ createdAt: 1 })
+      .lean(),
+  ]);
 
   const latestPackageByEnquiry = new Map<string, { _id: any; name: string }>();
   for (const lp of linkedPackages) {
@@ -780,13 +792,30 @@ export const getAllEnquiries = asyncHandler(async (req: Request, res: Response) 
     }
   }
 
+  const bookingsByEnquiry = new Map<string, any[]>();
+  for (const b of linkedBookingsList) {
+    const eid = String((b as any).enquiry);
+    if (!bookingsByEnquiry.has(eid)) bookingsByEnquiry.set(eid, []);
+    bookingsByEnquiry.get(eid)!.push(b);
+  }
+
+  const microsByEnquiry = new Map<string, any[]>();
+  for (const m of linkedMicroList) {
+    const eid = String((m as any).enquiry);
+    if (!microsByEnquiry.has(eid)) microsByEnquiry.set(eid, []);
+    microsByEnquiry.get(eid)!.push(m);
+  }
+
   const sanitizedEnquiries = enquiries.map((e) => {
     const obj = e.toObject();
-    const latest = latestPackageByEnquiry.get(String(e._id));
+    const eid = String(e._id);
+    const latest = latestPackageByEnquiry.get(eid);
     if (latest) {
       obj.package = latest._id;
       obj.packageName = latest.name;
     }
+    obj.linkedBookings = bookingsByEnquiry.get(eid) || [];
+    obj.linkedMicroOperations = microsByEnquiry.get(eid) || [];
     return obj;
   });
 
@@ -829,21 +858,100 @@ export const getEnquiryById = asyncHandler(async (req: Request, res: Response) =
     }
   }
 
-  // Fetch all packages & micro operations linked to this enquiry (newest first) and past activity logs
-  const [linkedItineraries, linkedMicroOperations, activityLogs] = await Promise.all([
+  // Fetch all packages, bookings & micro operations linked to this enquiry and past activity logs
+  const [linkedItineraries, linkedBookingsRaw, linkedMicroOperations, activityLogs] = await Promise.all([
     Package.find({ enquiryId: enquiry._id })
       .select('_id name slug price isInternational duration destination customDestinationText createdAt')
       .populate('destination', 'name')
       .sort({ createdAt: -1 })
       .lean(),
+    Booking.find({ enquiry: enquiry._id })
+      .select('_id bookingId package destination travelDate returnDate totalAmount paidAmount bookingStatus paymentStatus paymentFinanceStatus paymentLinkToken paymentLinkAmount bookingSource createdAt')
+      .populate('package', 'name slug customDestinationText')
+      .populate('destination', 'name')
+      .sort({ createdAt: 1 })
+      .lean(),
     Operation.find({ enquiry: enquiry._id, operationCategory: 'micro' })
       .select('_id operationId destination travelDates sellingPrice status microServiceTypes microMeta publicToken createdAt')
-      .sort({ createdAt: -1 })
+      .sort({ createdAt: 1 })
       .lean(),
     ActivityLog.find({ entity: 'enquiry', entityId: String(enquiry._id) })
       .sort({ createdAt: -1 })
       .lean(),
   ]);
+
+  // Attach linked Operation summary to each Booking on this enquiry
+  const linkedBookingIds = linkedBookingsRaw.map((b: any) => b._id);
+  const linkedOpsForBookings = linkedBookingIds.length > 0
+    ? await Operation.find({
+        $or: [{ booking: { $in: linkedBookingIds } }, { bookings: { $in: linkedBookingIds } }],
+      })
+        .select('_id operationId booking bookings status')
+        .lean()
+    : [];
+
+  const opByBookingId = new Map<string, { _id: any; operationId: string; status: string }>();
+  for (const op of linkedOpsForBookings) {
+    if (op.booking) {
+      opByBookingId.set(String(op.booking), { _id: op._id, operationId: op.operationId, status: op.status });
+    }
+    if (Array.isArray(op.bookings)) {
+      for (const bid of op.bookings) {
+        opByBookingId.set(String(bid), { _id: op._id, operationId: op.operationId, status: op.status });
+      }
+    }
+  }
+
+  const linkedBookings = linkedBookingsRaw.map((b: any) => ({
+    ...b,
+    operation: opByBookingId.get(String(b._id)) || null,
+  }));
+
+  // Also check if this customer has other bookings outside this enquiry (same user, email, or phone)
+  const customerMatchClauses: any[] = [];
+  if (enquiry.user) {
+    customerMatchClauses.push({ user: enquiry.user });
+  }
+  const normEmail = String(enquiry.email || '').trim().toLowerCase();
+  if (normEmail && !normEmail.startsWith('no-email-')) {
+    const escapedEmail = normEmail.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    customerMatchClauses.push({ contactEmail: new RegExp(`^${escapedEmail}$`, 'i') });
+  }
+  const phoneDigits = String(enquiry.phone || '').replace(/\D/g, '').slice(-10);
+  if (phoneDigits.length >= 7) {
+    customerMatchClauses.push({ contactPhone: new RegExp(`${phoneDigits}$`) });
+  }
+
+  const [customerBookingsRaw, customerMicroRaw] = customerMatchClauses.length > 0
+    ? await Promise.all([
+        Booking.find({
+          $or: customerMatchClauses,
+          enquiry: { $ne: enquiry._id },
+          bookingStatus: { $ne: 'cancelled' },
+        })
+          .select('_id bookingId package destination enquiry travelDate totalAmount paidAmount bookingStatus paymentStatus paymentFinanceStatus createdAt')
+          .populate('package', 'name slug customDestinationText')
+          .populate('destination', 'name')
+          .sort({ createdAt: -1 })
+          .limit(20)
+          .lean(),
+        Operation.find({
+          $or: [
+            ...(normEmail && !normEmail.startsWith('no-email-')
+              ? [{ customerEmail: new RegExp(`^${normEmail.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') }]
+              : []),
+            ...(phoneDigits.length >= 7 ? [{ customerPhone: new RegExp(`${phoneDigits}$`) }] : []),
+          ],
+          enquiry: { $ne: enquiry._id },
+          operationCategory: 'micro',
+          status: { $ne: 'cancelled' },
+        })
+          .select('_id operationId destination travelDates sellingPrice status microServiceTypes microMeta publicToken enquiry createdAt')
+          .sort({ createdAt: -1 })
+          .limit(20)
+          .lean(),
+      ])
+    : [[], []];
 
   // When multiple itineraries are linked, ensure enquiry.package and enquiry.packageName always reflect the latest linked itinerary
   if (linkedItineraries && linkedItineraries.length > 0) {
@@ -882,7 +990,10 @@ export const getEnquiryById = asyncHandler(async (req: Request, res: Response) =
       ...enquiry.toJSON(),
       packageName: (linkedItineraries && linkedItineraries.length > 0) ? (linkedItineraries[0] as any).name : enquiry.packageName,
       linkedItineraries,
+      linkedBookings,
       linkedMicroOperations,
+      customerBookings: customerBookingsRaw,
+      customerMicroOperations: customerMicroRaw,
       activityLogs,
     },
   });

@@ -621,18 +621,21 @@ export const createManualBooking = asyncHandler(async (req: Request, res: Respon
   if (!customer) throw new AppError('Customer account not found. Please select a valid customer.', 404);
 
   if (enquiryId) {
-    const existingEnq = await Enquiry.findById(enquiryId)
-      .populate('bookingRef', 'bookingId bookingStatus paidAmount paymentFinanceStatus');
-    const existingRef = existingEnq?.bookingRef as any;
-    if (existingRef && typeof existingRef === 'object' && existingRef.bookingStatus !== 'cancelled') {
+    const existingSamePkg = await Booking.findOne({
+      enquiry: enquiryId,
+      package: packageId,
+      bookingStatus: { $ne: 'cancelled' },
+    }).select('bookingId bookingStatus paidAmount paymentFinanceStatus');
+
+    if (existingSamePkg) {
       const hasCommittedBooking =
-        existingRef.bookingStatus !== 'pending' ||
-        (Number(existingRef.paidAmount) || 0) > 0 ||
-        existingRef.paymentFinanceStatus === 'pending_approval';
+        existingSamePkg.bookingStatus !== 'pending' ||
+        (Number(existingSamePkg.paidAmount) || 0) > 0 ||
+        existingSamePkg.paymentFinanceStatus === 'pending_approval';
       if (hasCommittedBooking) {
-        const refCode = existingRef.bookingId || String(existingRef._id).slice(-6).toUpperCase();
+        const refCode = existingSamePkg.bookingId || String(existingSamePkg._id).slice(-6).toUpperCase();
         throw new AppError(
-          `This enquiry already has an active booking (#${refCode}). Open that booking to collect further payments or generate a pay link.`,
+          `This itinerary already has an active booking (#${refCode}) on this enquiry. Open that booking to collect further payments or select a different itinerary.`,
           400
         );
       }
