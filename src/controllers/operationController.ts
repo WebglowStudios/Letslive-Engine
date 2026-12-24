@@ -1248,16 +1248,62 @@ export const importFromItinerary = asyncHandler(async (req: Request, res: Respon
     skipped.push('accommodation');
   } else {
     const accDocs: object[] = [];
+    const IST_MS = 5.5 * 60 * 60 * 1000;
+    const DAY_MS = 24 * 60 * 60 * 1000;
+    const parseCalendarDate = (val?: unknown): Date | undefined => {
+      if (!val || typeof val !== 'string') return undefined;
+      const trimmed = val.trim();
+      // Ignore time-only strings like "12:00 PM" or "14:00"
+      if (!trimmed || (/^\d{1,2}:\d{2}/.test(trimmed) && !/\d{4}/.test(trimmed))) return undefined;
+      const d = new Date(trimmed);
+      return isNaN(d.getTime()) ? undefined : d;
+    };
+    const istDayNumber = (d: Date): number => {
+      const shifted = new Date(d.getTime() + IST_MS);
+      return Math.floor(Date.UTC(shifted.getUTCFullYear(), shifted.getUTCMonth(), shifted.getUTCDate()) / DAY_MS);
+    };
+    const addDaysToDate = (base: Date, days: number): Date => {
+      const d = new Date(base);
+      d.setDate(d.getDate() + days);
+      return d;
+    };
+    const isNonHotelDayText = (txt?: string): boolean => {
+      const t = String(txt || '').trim().toLowerCase();
+      if (!t || ['none', 'nil', 'na', 'n/a', '-', 'no stay', 'no hotel', 'not included'].includes(t)) return true;
+      const mentionsLodging = /(hotel|resort|camp|tent|villa|homestay|lodge|palace|residency|inn|suites|cottage)/.test(t);
+      if (!mentionsLodging && /(overnight|enroute|en route|in transit|transit|journey|departure|return trip|onboard|train|flight|bus)/.test(t)) {
+        return true;
+      }
+      return false;
+    };
+    const sortedItinerary = [...(pkg.itinerary || [])].sort((a: any, b: any) => (Number(a.day) || 0) - (Number(b.day) || 0));
+    const firstHotelDayEntry = sortedItinerary.find((d: any) => Number(d.day) > 0 && !isNonHotelDayText(d.accommodation));
+    const firstHotelDay = firstHotelDayEntry ? Number(firstHotelDayEntry.day) : 1;
+
+    const findMatchingItineraryDay = (candidates: string[], minDay: number): number | undefined => {
+      const cleaned = candidates
+        .map((c) => c.toLowerCase().replace(/\([^)]*\)/g, '').replace(/\b(hotel|resort|similar|or similar)\b/g, '').trim())
+        .filter((c) => c.length >= 4);
+      if (cleaned.length === 0) return undefined;
+      for (const day of sortedItinerary) {
+        const dayNum = Number(day.day) || 0;
+        if (dayNum < minDay || isNonHotelDayText(day.accommodation)) continue;
+        const accNorm = String(day.accommodation || '').toLowerCase();
+        if (cleaned.some((cand) => accNorm.includes(cand) || (accNorm.length >= 4 && cand.includes(accNorm)))) {
+          return dayNum;
+        }
+      }
+      return undefined;
+    };
+
+    const pkgStartDate = parseCalendarDate(pkg.travelDates?.startDate ? String(pkg.travelDates.startDate) : undefined);
     let currentStayDay = 1;
     let stayIdx = 0;
 
     for (const stay of (pkg.stays || [])) {
-      const nights = stay.nights || 1;
-      const checkInDate = computeDate(currentStayDay);
-      const checkOutDate = computeDate(currentStayDay + nights);
-      
+      const nights = Math.max(1, Number(stay.nights) || 1);
       const stayLocation = stay.address || (stay as any).location || (stay as any).city || '';
-      
+
       // Check if linked booking has a selected hotel option for this stay
       const selectedOption = linkedBooking?.selectedHotelOptions?.find(
         (o: any) => o.stayIndex === stayIdx || (o.stayName && (o.stayName === stay.name || o.stayName === stay.hotelName || o.stayName === stay.stayLocation))
@@ -1266,6 +1312,62 @@ export const importFromItinerary = asyncHandler(async (req: Request, res: Respon
       const hotelName = selectedOption?.hotelName || stay.hotelName || stay.name || '';
       const roomType = selectedOption?.roomType || stay.roomType || '';
       const hotelRating = selectedOption?.rating || selectedOption?.hotelRating || stay.hotelRating || stay.rating || '';
+
+      const explicitCheckIn = parseCalendarDate(stay.checkIn);
+      const explicitCheckOut = parseCalendarDate(stay.checkOut);
+      const hasCustomWindowCheckIn = Boolean(
+        explicitCheckIn && (
+          pkgStartDate ||
+          pkg.isCustom ||
+          pkg.enquiryId ||
+          !startDate ||
+          (istDayNumber(explicitCheckIn) >= istDayNumber(startDate) - 1 &&
+           istDayNumber(explicitCheckIn) <= istDayNumber(startDate) + 60)
+        )
+      );
+      let stayStartDay = currentStayDay;
+      let checkInDate: Date | undefined;
+      let checkOutDate: Date | undefined;
+
+      if (hasCustomWindowCheckIn && explicitCheckIn) {
+        if (pkgStartDate && startDate) {
+          const offsetDays = istDayNumber(explicitCheckIn) - istDayNumber(pkgStartDate);
+          if (Math.abs(offsetDays) <= 90) {
+            stayStartDay = Math.max(1, 1 + offsetDays);
+            checkInDate = computeDate(stayStartDay);
+          }
+        }
+        if (!checkInDate) {
+          checkInDate = explicitCheckIn;
+          if (startDate) {
+            stayStartDay = Math.max(1, 1 + (istDayNumber(explicitCheckIn) - istDayNumber(startDate)));
+          }
+        }
+        if (explicitCheckOut && pkgStartDate && startDate) {
+          const outOffsetDays = istDayNumber(explicitCheckOut) - istDayNumber(pkgStartDate);
+          if (Math.abs(outOffsetDays) <= 90 && outOffsetDays >= stayStartDay) {
+            checkOutDate = computeDate(1 + outOffsetDays);
+          }
+        }
+        if (!checkOutDate && checkInDate) {
+          checkOutDate = addDaysToDate(checkInDate, nights);
+        }
+      } else {
+        const matchedDay = findMatchingItineraryDay(
+          [hotelName, stay.name || '', stay.hotelName || '', ...(Array.isArray(stay.options) ? stay.options.map((o: any) => o?.name || '') : [])],
+          currentStayDay
+        );
+        if (matchedDay !== undefined) {
+          stayStartDay = matchedDay;
+        } else if (stayIdx === 0 && firstHotelDay > 1) {
+          stayStartDay = firstHotelDay;
+        }
+        checkInDate = computeDate(stayStartDay);
+        checkOutDate = computeDate(stayStartDay + nights);
+      }
+
+      const checkInRemark = !explicitCheckIn && stay.checkIn ? `Time In: ${stay.checkIn}` : '';
+      const checkOutRemark = !explicitCheckOut && stay.checkOut ? `Time Out: ${stay.checkOut}` : '';
 
       accDocs.push({
         operation: opId,
@@ -1278,17 +1380,17 @@ export const importFromItinerary = asyncHandler(async (req: Request, res: Respon
         nights: nights,
         rooms: stay.rooms || 1,
         confirmationNumber: stay.confirmationNo || '',
-        tripDay: `Day ${currentStayDay}-${currentStayDay + nights}`,
+        tripDay: `Day ${stayStartDay}-${stayStartDay + nights}`,
         remarks: [
           stay.remark || '',
           hotelRating ? `${hotelRating} property` : '',
           stayLocation,
-          stay.checkIn ? `Time In: ${stay.checkIn}` : '',
-          stay.checkOut ? `Time Out: ${stay.checkOut}` : ''
+          checkInRemark,
+          checkOutRemark,
         ].filter(Boolean).join(' | '),
         paymentStatus: 'pending',
       });
-      currentStayDay += nights;
+      currentStayDay = stayStartDay + nights;
       stayIdx++;
     }
 
@@ -2505,6 +2607,10 @@ export const createMicroOperation = asyncHandler(async (req: Request, res: Respo
     isInternational = false,
     panCard = '',
     priceUnit = 'group',
+    adults: reqAdults,
+    children: reqChildren,
+    infants: reqInfants,
+    pax: reqPax,
     travellers = [],
     services = [],
     salespersonId,
@@ -2535,9 +2641,13 @@ export const createMicroOperation = asyncHandler(async (req: Request, res: Respo
 
   const cleanTravellers = sanitizeMicroTravellers(travellers, guestName, guestPhone, guestEmail, panCard);
 
-  const resolvedAdults = Math.max(1, cleanTravellers.filter((t: any) => t.type !== 'child' && t.type !== 'infant').length);
-  const resolvedChildren = cleanTravellers.filter((t: any) => t.type === 'child').length;
-  const paxCount = Math.max(1, cleanTravellers.length);
+  const rosterAdults = cleanTravellers.filter((t: any) => t.type !== 'child' && t.type !== 'infant').length;
+  const rosterChildren = cleanTravellers.filter((t: any) => t.type === 'child').length;
+  const rosterInfants = cleanTravellers.filter((t: any) => t.type === 'infant').length;
+  const resolvedAdults = Math.max(1, Number(reqAdults) || 0, rosterAdults);
+  const resolvedChildren = Math.max(0, Number(reqChildren) || 0, rosterChildren);
+  const resolvedInfants = Math.max(0, Number(reqInfants) || 0, rosterInfants);
+  const paxCount = Math.max(1, Number(reqPax) || 0, resolvedAdults + resolvedChildren + resolvedInfants, cleanTravellers.length);
   const leadName = String(guestName || cleanTravellers[0]?.name || 'Guest').trim();
 
   const resolvedSalespersonId = salespersonId || req.user?._id;
@@ -2618,6 +2728,7 @@ export const createMicroOperation = asyncHandler(async (req: Request, res: Respo
       pax: paxCount,
       adults: resolvedAdults,
       children: resolvedChildren,
+      infants: resolvedInfants,
     },
     customers: [
       {
@@ -2627,6 +2738,7 @@ export const createMicroOperation = asyncHandler(async (req: Request, res: Respo
         pax: paxCount,
         adults: resolvedAdults,
         children: resolvedChildren,
+        infants: resolvedInfants,
       },
     ],
     destination: resolvedDestination,
@@ -2650,6 +2762,10 @@ export const createMicroOperation = asyncHandler(async (req: Request, res: Respo
       collectionMethod: isQuote ? undefined : (isOnlineLink ? 'online_link' : 'offline'),
       pendingFinanceApproval: isOfflineConfirmed && paidNum > 0,
       priceUnit: resolvedPriceUnit,
+      adultsCount: resolvedAdults,
+      childrenCount: resolvedChildren,
+      infantsCount: resolvedInfants,
+      paxCount,
       isInternational: Boolean(isInternational),
       ...(String(panCard || cleanTravellers[0]?.panCard || '').trim()
         ? { panCard: String(panCard || cleanTravellers[0]?.panCard || '').trim().toUpperCase() }
@@ -2870,6 +2986,10 @@ export const updateMicroOperation = asyncHandler(async (req: Request, res: Respo
     isInternational,
     panCard,
     priceUnit,
+    adults: reqAdults,
+    children: reqChildren,
+    infants: reqInfants,
+    pax: reqPax,
     travellers = [],
     services = [],
     salespersonId,
@@ -2898,9 +3018,13 @@ export const updateMicroOperation = asyncHandler(async (req: Request, res: Respo
     panCard !== undefined ? panCard : (operation.microMeta as any)?.panCard
   );
 
-  const resolvedAdults = Math.max(1, cleanTravellers.filter((t: any) => t.type !== 'child' && t.type !== 'infant').length);
-  const resolvedChildren = cleanTravellers.filter((t: any) => t.type === 'child').length;
-  const paxCount = Math.max(1, cleanTravellers.length);
+  const rosterAdults = cleanTravellers.filter((t: any) => t.type !== 'child' && t.type !== 'infant').length;
+  const rosterChildren = cleanTravellers.filter((t: any) => t.type === 'child').length;
+  const rosterInfants = cleanTravellers.filter((t: any) => t.type === 'infant').length;
+  const resolvedAdults = Math.max(1, Number(reqAdults) || 0, rosterAdults);
+  const resolvedChildren = Math.max(0, Number(reqChildren) || 0, rosterChildren);
+  const resolvedInfants = Math.max(0, Number(reqInfants) || 0, rosterInfants);
+  const paxCount = Math.max(1, Number(reqPax) || 0, resolvedAdults + resolvedChildren + resolvedInfants, cleanTravellers.length);
   const leadName = String(guestName || cleanTravellers[0]?.name || 'Guest').trim();
 
   await validateOperationAssignees(opsAssigneeId || undefined, salespersonId || undefined);
@@ -2984,6 +3108,7 @@ export const updateMicroOperation = asyncHandler(async (req: Request, res: Respo
     pax: paxCount,
     adults: resolvedAdults,
     children: resolvedChildren,
+    infants: resolvedInfants,
   };
   operation.customers = [
     {
@@ -2993,6 +3118,7 @@ export const updateMicroOperation = asyncHandler(async (req: Request, res: Respo
       pax: paxCount,
       adults: resolvedAdults,
       children: resolvedChildren,
+      infants: resolvedInfants,
     },
   ];
   operation.destination = resolvedDestination;
@@ -3019,6 +3145,10 @@ export const updateMicroOperation = asyncHandler(async (req: Request, res: Respo
     bookingMode,
     isQuote: bookingMode === 'quote',
     priceUnit: resolvedPriceUnit,
+    adultsCount: resolvedAdults,
+    childrenCount: resolvedChildren,
+    infantsCount: resolvedInfants,
+    paxCount,
     ...(isInternational !== undefined ? { isInternational: Boolean(isInternational) } : {}),
     ...(panCard !== undefined
       ? { panCard: String(panCard || '').trim().toUpperCase() || undefined }

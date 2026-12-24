@@ -14,6 +14,7 @@ export interface IOperation extends Document {
     pax: number;
     adults?: number;
     children?: number;
+    infants?: number;
   };
   customers: {
     name: string;
@@ -22,6 +23,7 @@ export interface IOperation extends Document {
     pax: number;
     adults?: number;
     children?: number;
+    infants?: number;
   }[];
   destination: string;
   travelDates: {
@@ -95,6 +97,7 @@ export interface IOperation extends Document {
       pax: { type: Number, default: 1 },
       adults: { type: Number },
       children: { type: Number },
+      infants: { type: Number },
     },
     customers: [{
       name: { type: String, required: true },
@@ -103,6 +106,7 @@ export interface IOperation extends Document {
       pax: { type: Number, default: 1 },
       adults: { type: Number },
       children: { type: Number },
+      infants: { type: Number },
     }],
     destination: { type: String, required: true },
     travelDates: {
