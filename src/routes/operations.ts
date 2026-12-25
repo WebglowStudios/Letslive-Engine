@@ -8,6 +8,7 @@ import {
   addVendorPayment, updateVendorPayment, deleteVendorPayment,
   addCustomerPayment, updateCustomerPayment, deleteCustomerPayment, notifyCustomerPayment, splitCustomerPayment, allotCustomerPaymentAdvance,
   getFinanceOverview, getUrgentPayments, getSalespersonStats, addOperationPassenger,
+  getCustomAirports, saveCustomAirport,
 } from '../controllers/operationController.js';
 import { getInstallmentDetails, createInstallmentOrder, verifyInstallmentPayment } from '../controllers/installmentPaymentController.js';
 
@@ -25,6 +26,10 @@ router.use(protect, requirePermission('dashboard.view'));
 router.get('/finance/overview', requirePermission('dashboard.view'), getFinanceOverview);
 router.get('/finance/urgent', getUrgentPayments);
 router.get('/salesperson/stats', requirePermission('dashboard.view'), getSalespersonStats);
+
+// Custom Airports Directory (before /:id)
+router.get('/custom-airports', getCustomAirports);
+router.post('/custom-airports', saveCustomAirport);
 
 // Operations
 router.get('/', getOperations);

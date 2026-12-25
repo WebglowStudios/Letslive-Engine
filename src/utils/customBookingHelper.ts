@@ -60,7 +60,7 @@ export async function findActiveBookingForCustomPackage(packageId: string | mong
     bookingStatus: { $ne: 'cancelled' },
     $or: [
       { paidAmount: { $gt: 0 } },
-      { bookingStatus: { $in: ['confirmed', 'staff-confirmed', 'vendor-confirmed', 'in-progress', 'completed'] } },
+      { bookingStatus: { $in: ['confirmed', 'staff-confirmed', 'vendor-confirmed', 'ready-to-go', 'in-progress', 'completed'] } },
     ],
   }).sort({ createdAt: 1 });
 }

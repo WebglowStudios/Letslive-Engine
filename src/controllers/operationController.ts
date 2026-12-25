@@ -10,6 +10,7 @@ import OperationAccommodation from '../models/OperationAccommodation.js';
 import OperationActivity from '../models/OperationActivity.js';
 import VendorPayment from '../models/VendorPayment.js';
 import CustomerPayment from '../models/CustomerPayment.js';
+import CustomAirport from '../models/CustomAirport.js';
 import mongoose from 'mongoose';
 import { asyncHandler } from '../middleware/asyncHandler.js';
 import { AppError } from '../middleware/errorHandler.js';
@@ -74,10 +75,35 @@ export const getOperations = asyncHandler(async (req: Request, res: Response) =>
       filter.microServiceTypes = svc;
     }
   }
+  // IST-aware day boundaries so both UTC-midnight and IST-midnight stored travel dates match accurately
+  const IST_OFFSET_MS = 330 * 60 * 1000;
+  const DAY_MS = 24 * 60 * 60 * 1000;
+  const nowIst = new Date(Date.now() + IST_OFFSET_MS);
+  const todayIso = nowIst.toISOString().slice(0, 10);
+  const todayIstMidnightUtc = new Date(new Date(`${todayIso}T00:00:00.000Z`).getTime() - IST_OFFSET_MS);
+  const endOfTodayIstUtc = new Date(todayIstMidnightUtc.getTime() + DAY_MS - 1);
+
+  const pnrNonEmptyCriteria = {
+    $or: [
+      { pnr: { $exists: true, $nin: ['', null] } },
+      { referenceCode: { $exists: true, $nin: ['', null] } },
+      { 'legs.pnr': { $exists: true, $nin: ['', null] } },
+      { 'details.pnr': { $exists: true, $nin: ['', null] } },
+    ],
+  };
+
   if (req.query.search) {
     const s = String(req.query.search).trim();
     if (s) {
-      const rx = new RegExp(s, 'i');
+      const rx = new RegExp(s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+      const pnrMatchedOps = await OperationTransport.find({
+        $or: [
+          { pnr: rx },
+          { referenceCode: rx },
+          { 'legs.pnr': rx },
+          { 'details.pnr': rx },
+        ],
+      }).distinct('operation');
       extraAnd.push({
         $or: [
           { operationId: rx },
@@ -86,27 +112,16 @@ export const getOperations = asyncHandler(async (req: Request, res: Response) =>
           { 'customer.email': rx },
           { 'customer.phone': rx },
           { 'microMeta.title': rx },
+          ...(pnrMatchedOps.length > 0 ? [{ _id: { $in: pnrMatchedOps } }] : []),
         ],
       });
     }
-  }
-  if (extraAnd.length === 1) {
-    Object.assign(filter, extraAnd[0]);
-  } else if (extraAnd.length > 1) {
-    filter.$and = extraAnd;
   }
   if (req.user!.role === 'staff' || req.user!.role === 'ops-staff') {
     filter.assignedTo = req.user!._id;
   } else if (req.user!.role === 'sales-staff') {
     filter.salesperson = req.user!._id;
   }
-
-  // IST-aware day boundaries so both UTC-midnight and IST-midnight stored travel dates match accurately
-  const IST_OFFSET_MS = 330 * 60 * 1000;
-  const DAY_MS = 24 * 60 * 60 * 1000;
-  const nowIst = new Date(Date.now() + IST_OFFSET_MS);
-  const todayIso = nowIst.toISOString().slice(0, 10);
-  const todayIstMidnightUtc = new Date(new Date(`${todayIso}T00:00:00.000Z`).getTime() - IST_OFFSET_MS);
 
   const windowParam = (req.query.window as string) || '';
   const upcomingFlag = req.query.upcoming === 'true';
@@ -115,7 +130,23 @@ export const getOperations = asyncHandler(async (req: Request, res: Response) =>
   const sortByParam = (req.query.sortBy as string) || 'created-desc';
 
   const travelStartRange: Record<string, Date> = {};
-  if (windowParam === '7' || windowParam === '15' || windowParam === '30') {
+  if (windowParam === 'ongoing') {
+    extraAnd.push({
+      $or: [
+        { status: 'in-progress' },
+        {
+          'travelDates.start': { $lte: endOfTodayIstUtc },
+          'travelDates.end': { $gte: todayIstMidnightUtc },
+        },
+        {
+          'travelDates.start': { $gte: todayIstMidnightUtc, $lte: endOfTodayIstUtc },
+        },
+      ],
+    });
+    if (!req.query.status && req.query.incentiveStatus !== 'pending') {
+      filter.status = { $nin: ['cancelled', 'completed'] };
+    }
+  } else if (windowParam === '7' || windowParam === '15' || windowParam === '30') {
     const windowDays = parseInt(windowParam, 10);
     travelStartRange.$gte = todayIstMidnightUtc;
     travelStartRange.$lte = new Date(todayIstMidnightUtc.getTime() + (windowDays + 1) * DAY_MS - 1);
@@ -124,6 +155,21 @@ export const getOperations = asyncHandler(async (req: Request, res: Response) =>
     }
   } else if (windowParam === 'upcoming' || upcomingFlag) {
     travelStartRange.$gte = todayIstMidnightUtc;
+    if (!req.query.status && req.query.incentiveStatus !== 'pending') {
+      filter.status = { $nin: ['cancelled', 'completed'] };
+    }
+  }
+
+  if (req.query.hasActivePnr === 'true') {
+    const pnrOpIds = await OperationTransport.find(pnrNonEmptyCriteria).distinct('operation');
+    extraAnd.push({ _id: { $in: pnrOpIds } });
+    extraAnd.push({
+      $or: [
+        { 'travelDates.end': { $gte: todayIstMidnightUtc } },
+        { 'travelDates.start': { $gte: todayIstMidnightUtc } },
+        { status: 'in-progress' },
+      ],
+    });
     if (!req.query.status && req.query.incentiveStatus !== 'pending') {
       filter.status = { $nin: ['cancelled', 'completed'] };
     }
@@ -144,14 +190,29 @@ export const getOperations = asyncHandler(async (req: Request, res: Response) =>
 
   if (Object.keys(travelStartRange).length > 0) {
     filter['travelDates.start'] = travelStartRange;
-  } else if (sortByParam === 'travel-asc') {
+  } else if (sortByParam === 'travel-asc' && windowParam !== 'ongoing') {
     filter['travelDates.start'] = { $ne: null };
   }
 
   if (req.query.hasPendingPayment === 'true') {
     const pendingCPs = await CustomerPayment.find({ status: { $in: ['partial', 'upcoming', 'overdue'] } }).select('operation');
     const opIds = pendingCPs.map(cp => cp.operation);
-    filter._id = { $in: opIds };
+    extraAnd.push({ _id: { $in: opIds } });
+  }
+
+  const microQuoteExclusion = {
+    $nor: [
+      { operationCategory: 'micro', status: 'planning', 'microMeta.bookingMode': 'quote' },
+      { operationCategory: 'micro', status: 'planning', 'microMeta.isQuote': true },
+    ],
+  };
+
+  if (req.query.includeQuotes !== 'true') {
+    extraAnd.push(microQuoteExclusion);
+  }
+
+  if (extraAnd.length > 0) {
+    filter.$and = extraAnd;
   }
 
   const sortOrder: Record<string, 1 | -1> =
@@ -163,6 +224,7 @@ export const getOperations = asyncHandler(async (req: Request, res: Response) =>
 
   const alertScope: Record<string, unknown> = {
     status: { $nin: ['completed', 'cancelled'] },
+    ...(req.query.includeQuotes !== 'true' ? microQuoteExclusion : {}),
   };
   if (filter.assignedTo) alertScope.assignedTo = filter.assignedTo;
   if (filter.salesperson) alertScope.salesperson = filter.salesperson;
@@ -172,7 +234,9 @@ export const getOperations = asyncHandler(async (req: Request, res: Response) =>
   const endOf15Days = new Date(todayIstMidnightUtc.getTime() + 16 * DAY_MS - 1);
   const endOf30Days = new Date(todayIstMidnightUtc.getTime() + 31 * DAY_MS - 1);
 
-  const [operations, total, next2DaysCount, next7DaysCount, next15DaysCount, next30DaysCount, allUpcomingCount] = await Promise.all([
+  const allPnrOpIds = await OperationTransport.find(pnrNonEmptyCriteria).distinct('operation');
+
+  const [operations, total, ongoingCount, activePnrCount, next2DaysCount, next7DaysCount, next15DaysCount, next30DaysCount, allUpcomingCount] = await Promise.all([
     Operation.find(filter)
       .populate({
         path: 'bookings',
@@ -190,12 +254,46 @@ export const getOperations = asyncHandler(async (req: Request, res: Response) =>
       .skip(skip)
       .limit(limit),
     Operation.countDocuments(filter),
+    Operation.countDocuments({
+      ...alertScope,
+      $or: [
+        { status: 'in-progress' },
+        { 'travelDates.start': { $lte: endOfTodayIstUtc }, 'travelDates.end': { $gte: todayIstMidnightUtc } },
+        { 'travelDates.start': { $gte: todayIstMidnightUtc, $lte: endOfTodayIstUtc } },
+      ],
+    }),
+    allPnrOpIds.length > 0
+      ? Operation.countDocuments({
+          ...alertScope,
+          _id: { $in: allPnrOpIds },
+          $or: [
+            { 'travelDates.end': { $gte: todayIstMidnightUtc } },
+            { 'travelDates.start': { $gte: todayIstMidnightUtc } },
+            { status: 'in-progress' },
+          ],
+        })
+      : Promise.resolve(0),
     Operation.countDocuments({ ...alertScope, 'travelDates.start': { $gte: todayIstMidnightUtc, $lte: endOf48Hours } }),
     Operation.countDocuments({ ...alertScope, 'travelDates.start': { $gte: todayIstMidnightUtc, $lte: endOf7Days } }),
     Operation.countDocuments({ ...alertScope, 'travelDates.start': { $gte: todayIstMidnightUtc, $lte: endOf15Days } }),
     Operation.countDocuments({ ...alertScope, 'travelDates.start': { $gte: todayIstMidnightUtc, $lte: endOf30Days } }),
     Operation.countDocuments({ ...alertScope, 'travelDates.start': { $gte: todayIstMidnightUtc } }),
   ]);
+
+  // Batch-fetch transport PNRs for all returned operations
+  const pageOpIds = operations.map((op) => op._id);
+  const pageTransports = pageOpIds.length > 0
+    ? await OperationTransport.find({ operation: { $in: pageOpIds } })
+        .select('operation type airline flightNumber pnr referenceCode serviceDate details legs')
+        .lean()
+    : [];
+  const transportsByOp = new Map<string, any[]>();
+  for (const tr of pageTransports) {
+    const k = String(tr.operation);
+    const arr = transportsByOp.get(k) || [];
+    arr.push(tr);
+    transportsByOp.set(k, arr);
+  }
 
   // Attach live payment totals from actual CustomerPayments (not stale stored fields)
   const opsWithLiveData = await Promise.all(operations.map(async (op) => {
@@ -243,6 +341,67 @@ export const getOperations = asyncHandler(async (req: Request, res: Response) =>
     const grossProfit = effectiveSelling - totalCost;
     const profitPercentage = effectiveSelling > 0 ? Math.round((grossProfit / effectiveSelling) * 100) : 0;
 
+    // Extract transport PNRs & active travel flags
+    const opEndedOrCancelled = op.status === 'completed' || op.status === 'cancelled';
+    const opTravelActive =
+      !opEndedOrCancelled &&
+      (op.status === 'in-progress' ||
+        Boolean(op.travelDates?.end && new Date(op.travelDates.end).getTime() >= todayIstMidnightUtc.getTime()) ||
+        Boolean(op.travelDates?.start && new Date(op.travelDates.start).getTime() >= todayIstMidnightUtc.getTime()));
+
+    const opTransports = transportsByOp.get(String(op._id)) || [];
+    const pnrMap = new Map<string, any>();
+    for (const tr of opTransports) {
+      const leg0 = Array.isArray(tr.legs) && tr.legs[0] ? tr.legs[0] : {};
+      const baseAirline = tr.airline || leg0.airline || '';
+      const baseFlightNo = tr.flightNumber || leg0.flightNumber || '';
+      const baseDate = leg0.date || tr.serviceDate || op.travelDates?.start;
+      const candidates: { code: string; date?: any; airline?: string; flightNumber?: string; from?: string; to?: string }[] = [];
+
+      const pushCode = (raw: unknown, meta: { date?: any; airline?: string; flightNumber?: string; from?: string; to?: string }) => {
+        const code = String(raw || '').trim();
+        if (!code || code === '—' || code === '-' || code === op.operationId) return;
+        candidates.push({ code, ...meta });
+      };
+
+      pushCode(tr.pnr, { date: baseDate, airline: baseAirline, flightNumber: baseFlightNo, from: leg0.from, to: leg0.to });
+      pushCode((tr.details as any)?.pnr, { date: baseDate, airline: baseAirline, flightNumber: baseFlightNo, from: leg0.from, to: leg0.to });
+      if (Array.isArray(tr.legs)) {
+        for (const lg of tr.legs) {
+          pushCode(lg?.pnr, {
+            date: lg?.date || baseDate,
+            airline: lg?.airline || baseAirline,
+            flightNumber: lg?.flightNumber || baseFlightNo,
+            from: lg?.from,
+            to: lg?.to,
+          });
+        }
+      }
+      if (candidates.length === 0 && ['flight', 'train', 'bus', 'ferry', 'cruise'].includes(String(tr.type || '').toLowerCase())) {
+        pushCode(tr.referenceCode, { date: baseDate, airline: baseAirline, flightNumber: baseFlightNo, from: leg0.from, to: leg0.to });
+      }
+
+      for (const c of candidates) {
+        const key = c.code.toUpperCase();
+        const itemDateMs = c.date ? new Date(c.date).getTime() : NaN;
+        const itemDateActive = !isNaN(itemDateMs) ? itemDateMs >= todayIstMidnightUtc.getTime() : opTravelActive;
+        const isActiveTravel = !opEndedOrCancelled && (itemDateActive || opTravelActive);
+        if (!pnrMap.has(key)) {
+          pnrMap.set(key, {
+            pnr: c.code,
+            type: tr.type || 'flight',
+            airline: c.airline || '',
+            flightNumber: c.flightNumber || '',
+            from: c.from || '',
+            to: c.to || '',
+            date: c.date || null,
+            isActiveTravel,
+          });
+        }
+      }
+    }
+    const pnrs = Array.from(pnrMap.values());
+
     return {
       ...op.toObject(),
       customer: normalizedCustomer,
@@ -252,6 +411,8 @@ export const getOperations = asyncHandler(async (req: Request, res: Response) =>
       effectiveSelling,   // live total billed to customer
       grossProfit,
       profitPercentage,
+      pnrs,
+      hasActivePnr: pnrs.some((p) => p.isActiveTravel),
     };
   }));
 
@@ -262,6 +423,8 @@ export const getOperations = asyncHandler(async (req: Request, res: Response) =>
     page,
     pages: Math.ceil(total / limit),
     alertCounts: {
+      ongoing: ongoingCount,
+      activePnr: activePnrCount,
       next2Days: next2DaysCount,
       next7Days: next7DaysCount,
       next15Days: next15DaysCount,
@@ -443,6 +606,7 @@ export const updateOperation = asyncHandler(async (req: Request, res: Response) 
     else if (req.body.status === 'cancelled') bookingStatus = 'cancelled';
     else if (req.body.status === 'planning') bookingStatus = 'confirmed';
     else if (req.body.status === 'vendor-confirmed') bookingStatus = 'vendor-confirmed';
+    else if (req.body.status === 'ready-to-go') bookingStatus = 'ready-to-go';
     else if (req.body.status === 'booked') bookingStatus = 'confirmed';
     
     await Booking.updateMany(
@@ -1269,7 +1433,7 @@ export const importFromItinerary = asyncHandler(async (req: Request, res: Respon
     };
     const isNonHotelDayText = (txt?: string): boolean => {
       const t = String(txt || '').trim().toLowerCase();
-      if (!t || ['none', 'nil', 'na', 'n/a', '-', 'no stay', 'no hotel', 'not included'].includes(t)) return true;
+      if (!t || /^(none|nil|na|n\/a|no stay|no hotel|no accommodation|not included|not applicable|self|-+)$/.test(t)) return true;
       const mentionsLodging = /(hotel|resort|camp|tent|villa|homestay|lodge|palace|residency|inn|suites|cottage)/.test(t);
       if (!mentionsLodging && /(overnight|enroute|en route|in transit|transit|journey|departure|return trip|onboard|train|flight|bus)/.test(t)) {
         return true;
@@ -2409,7 +2573,7 @@ async function syncMicroServiceChildren(params: {
         details.arrivalTime || details.arrival || schedArr || prevLeg.arrivalTime || ''
       ).trim();
 
-      const rawLegs = stype === 'cab' && Array.isArray(details.legs) && details.legs.length > 0
+      const rawLegs = (stype === 'cab' || stype === 'flight' || stype === 'train') && Array.isArray(details.legs) && details.legs.length > 0
         ? details.legs
         : [{}];
 
@@ -2418,18 +2582,19 @@ async function syncMicroServiceChildren(params: {
         return {
           from: rawLeg.from || (lIdx === 0 ? (details.from || details.pickup) : '') || prevItemLeg.from || '',
           to: rawLeg.to || (lIdx === 0 ? (details.to || details.drop) : '') || prevItemLeg.to || '',
-          date: s.serviceDate ? new Date(s.serviceDate) : (prevItemLeg.date || firstDate),
-          tripDay: `Day ${lIdx + 1}`,
+          date: rawLeg.date ? new Date(rawLeg.date) : (s.serviceDate ? new Date(s.serviceDate) : (prevItemLeg.date || firstDate)),
+          tripDay: rawLeg.tripDay || (stype === 'flight' || stype === 'train' ? `Seg ${lIdx + 1}` : `Day ${lIdx + 1}`),
           vehicleType: stype === 'flight' ? 'Flight' : stype === 'train' ? 'Train' : (rawLeg.vehicleType || details.vehicleType || rawLeg.transferType || details.transportMode || prevItemLeg.vehicleType || 'Cab'),
-          airline: details.airline || details.trainNameNo || details.operatorName || prevItemLeg.airline || '',
-          flightNumber: details.flightNumber || prevItemLeg.flightNumber || '',
-          pnr: refCode,
+          airline: rawLeg.airline || details.airline || details.trainNameNo || details.operatorName || prevItemLeg.airline || '',
+          flightNumber: rawLeg.flightNumber || (lIdx === 0 ? details.flightNumber : '') || prevItemLeg.flightNumber || '',
+          pnr: rawLeg.pnr || refCode,
           departureTime: rawLeg.departureTime || rawLeg.departure || (lIdx === 0 ? resolvedDeparture : '') || prevItemLeg.departureTime || '',
           arrivalTime: rawLeg.arrivalTime || rawLeg.arrival || (lIdx === 0 ? resolvedArrival : '') || prevItemLeg.arrivalTime || '',
           driverName: rawLeg.driverName || details.driverName || prevItemLeg.driverName || '',
           driverContact: rawLeg.driverContact || details.driverContact || prevItemLeg.driverContact || '',
           vehicleNumber: rawLeg.vehicleNumber || details.vehicleNumber || prevItemLeg.vehicleNumber || '',
-          notes: (Array.isArray(rawLeg.stops) && rawLeg.stops.length > 0 ? `Stops: ${rawLeg.stops.join(', ')}` : '') || details.inclusions || details.terminal || prevItemLeg.notes || '',
+          duration: rawLeg.duration || (rawLegs.length === 1 ? details.duration : '') || prevItemLeg.duration || '',
+          notes: rawLeg.layoverNote || (Array.isArray(rawLeg.stops) && rawLeg.stops.length > 0 ? `Stops: ${rawLeg.stops.join(', ')}` : '') || rawLeg.notes || (lIdx === 0 ? (details.inclusions || details.terminal) : '') || prevItemLeg.notes || '',
         };
       });
 
@@ -2580,9 +2745,19 @@ const sanitizeMicroTravellers = (
       ? String(guestEmail || t.email || '').trim() || undefined
       : String(t.email || '').trim() || undefined;
 
+    const firstNameVal = String(t.firstName || '').trim();
+    const lastNameVal = String(t.lastName || '').trim();
+    const composedFullName = [firstNameVal, lastNameVal].filter(Boolean).join(' ').trim();
+    const resolvedFullName =
+      composedFullName ||
+      String(t.name || '').trim() ||
+      (idx === 0 ? (guestName || 'Lead Guest') : `Guest ${idx + 1}`);
+
     return {
       id: String(t.id || `T-${idx + 1}`),
-      name: String(t.name || '').trim() || (idx === 0 ? (guestName || 'Lead Guest') : `Guest ${idx + 1}`),
+      name: resolvedFullName,
+      ...(firstNameVal ? { firstName: firstNameVal } : {}),
+      ...(lastNameVal ? { lastName: lastNameVal } : {}),
       type: (['adult', 'child', 'infant'].includes(String(t.type)) ? t.type : 'adult') as 'adult' | 'child' | 'infant',
       ...(gender ? { gender } : {}),
       ...(dobStr ? { dob: dobStr } : {}),
@@ -2891,6 +3066,7 @@ export const createMicroOperation = asyncHandler(async (req: Request, res: Respo
     if (isQuote) {
       await Enquiry.findByIdAndUpdate(sourceEnquiryId, {
         ...(isAlreadyConverted ? {} : { status: 'whatsapp-sent' }),
+        microServices: uniqueServiceTypes,
         $push: {
           timeline: {
             type: 'system',
@@ -2907,6 +3083,7 @@ export const createMicroOperation = asyncHandler(async (req: Request, res: Respo
       // Do NOT mark Enquiry 'converted' until Finance approves!
       await Enquiry.findByIdAndUpdate(sourceEnquiryId, {
         ...(isAlreadyConverted ? {} : { status: 'negotiation' }),
+        microServices: uniqueServiceTypes,
         $push: {
           notes: {
             text: `Micro Booking ${operationId} created by ${staffName}. Offline payment of ₹${paidNum.toLocaleString('en-IN')} (${paymentMode}) submitted for Finance Approval.`,
@@ -2929,6 +3106,7 @@ export const createMicroOperation = asyncHandler(async (req: Request, res: Respo
       const reqAmt = createdPayments[0]?.amount || totalSelling;
       await Enquiry.findByIdAndUpdate(sourceEnquiryId, {
         ...(isAlreadyConverted ? {} : { status: 'whatsapp-sent' }),
+        microServices: uniqueServiceTypes,
         $push: {
           notes: {
             text: `Micro Booking ${operationId} pay link generated by ${staffName} for ₹${reqAmt.toLocaleString('en-IN')} (Total: ₹${totalSelling.toLocaleString('en-IN')}). Awaiting client online payment.`,
@@ -3168,6 +3346,12 @@ export const updateMicroOperation = asyncHandler(async (req: Request, res: Respo
   };
   await operation.save();
 
+  if (operation.enquiry) {
+    await Enquiry.findByIdAndUpdate(operation.enquiry, {
+      microServices: uniqueServiceTypes,
+    }).catch(console.error);
+  }
+
   // Keep unpaid single installment in sync with edited total selling price
   const existingPayments = await CustomerPayment.find({ operation: operation._id });
   if (existingPayments.length === 1 && (existingPayments[0].paidAmount || 0) === 0 && (!existingPayments[0].financeStatus || existingPayments[0].financeStatus === 'none')) {
@@ -3296,5 +3480,53 @@ export const getPublicMicroOperation = asyncHandler(async (req: Request, res: Re
         paymentLink: cp.paymentLink,
       })),
     },
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//  CUSTOM AIRPORTS DIRECTORY (GLOBAL MANUAL SAVE FOR IATA DROPDOWN)
+// ═══════════════════════════════════════════════════════════════════════════════
+
+export const getCustomAirports = asyncHandler(async (_req: Request, res: Response) => {
+  const airports = await CustomAirport.find()
+    .sort({ updatedAt: -1 })
+    .select('iata city name country createdAt updatedAt')
+    .lean();
+
+  res.json({
+    status: 'success',
+    data: airports,
+  });
+});
+
+export const saveCustomAirport = asyncHandler(async (req: Request, res: Response) => {
+  const rawIata = String(req.body?.iata || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 10);
+  const city = String(req.body?.city || '').trim().slice(0, 120);
+  const name = String(req.body?.name || '').trim().slice(0, 200);
+  const country = String(req.body?.country || '').trim().slice(0, 100);
+
+  if (!rawIata || !city) {
+    throw new AppError('Both Airport IATA/Code and City are required', 400);
+  }
+
+  const userId = (req as Request & { user?: { _id?: mongoose.Types.ObjectId } }).user?._id;
+
+  const saved = await CustomAirport.findOneAndUpdate(
+    { iata: rawIata, city },
+    {
+      $set: {
+        iata: rawIata,
+        city,
+        name: name || `${city} Airport`,
+        country: country || 'Custom',
+        ...(userId ? { createdBy: userId } : {}),
+      },
+    },
+    { upsert: true, new: true, setDefaultsOnInsert: true }
+  ).lean();
+
+  res.status(201).json({
+    status: 'success',
+    data: saved,
   });
 });

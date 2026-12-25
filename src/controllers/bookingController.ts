@@ -848,14 +848,16 @@ export const getUserBookings = asyncHandler(async (req: Request, res: Response) 
 
   const bookings = rawBookings;
 
-  const Operation = (await import('../models/Operation.js')).default;
   const bookingIds = bookings.map(b => b._id);
-  const operations = await Operation.find({
-    $or: [
-      { bookings: { $in: bookingIds } },
-      { booking: { $in: bookingIds } },
-    ]
-  }).select('status voucherGenerated bookings booking').lean();
+  const bookingIdSet = new Set(bookingIds.map((id) => String(id)));
+  const operations = bookingIds.length > 0
+    ? await Operation.find({
+        $or: [
+          { bookings: { $in: bookingIds } },
+          { booking: { $in: bookingIds } },
+        ]
+      }).select('status voucherGenerated bookings booking').lean()
+    : [];
 
   const enhanced = bookings.map((b: any) => {
     const op = operations.find(o =>
@@ -864,7 +866,9 @@ export const getUserBookings = asyncHandler(async (req: Request, res: Response) 
     );
     const opStatus = op?.status;
     const isVendorConfirmed = opStatus === 'vendor-confirmed' ||
+      opStatus === 'ready-to-go' ||
       b.bookingStatus === 'vendor-confirmed' ||
+      b.bookingStatus === 'ready-to-go' ||
       ['in-progress', 'completed'].includes(opStatus || '') ||
       Boolean(op?.voucherGenerated);
     return {
@@ -876,10 +880,171 @@ export const getUserBookings = asyncHandler(async (req: Request, res: Response) 
     };
   });
 
+  // Also include customer's standalone Micro Bookings (Operations with operationCategory: 'micro')
+  const userEmail = String((req.user as any)?.email || '').trim().toLowerCase();
+  const userPhoneDigits = String((req.user as any)?.phone || '').replace(/\D/g, '');
+  const microMatchOr: Record<string, unknown>[] = [];
+
+  if (userEmail) {
+    const emailRx = new RegExp(`^${userEmail.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i');
+    microMatchOr.push(
+      { 'customer.email': emailRx },
+      { 'customers.email': emailRx },
+      { 'microMeta.travellers.email': emailRx }
+    );
+  }
+  if (userPhoneDigits.length >= 10) {
+    const last10 = userPhoneDigits.slice(-10);
+    const phonePattern = last10.split('').join('[\\s-]*');
+    const phoneRx = new RegExp(`${phonePattern}$`);
+    microMatchOr.push(
+      { 'customer.phone': phoneRx },
+      { 'customers.phone': phoneRx },
+      { 'microMeta.travellers.phone': phoneRx }
+    );
+  }
+
+  const userEnquiryQuery: Record<string, unknown>[] = [{ user: req.user!._id }];
+  if (userEmail) {
+    const emailRx = new RegExp(`^${userEmail.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i');
+    userEnquiryQuery.push({ email: emailRx });
+  }
+  const userEnquiries = await Enquiry.find({ $or: userEnquiryQuery }).select('_id').lean();
+  if (userEnquiries.length > 0) {
+    microMatchOr.push({ enquiry: { $in: userEnquiries.map((e) => e._id) } });
+  }
+
+  let mappedMicro: any[] = [];
+  if (microMatchOr.length > 0) {
+    const microOps = await Operation.find({
+      operationCategory: 'micro',
+      $or: microMatchOr,
+    })
+      .select('operationId operationCategory microServiceTypes publicToken microMeta customer customers destination travelDates sellingPrice status voucherGenerated bookings booking createdAt')
+      .sort({ createdAt: -1 })
+      .lean();
+
+    const uniqueMicroOps = microOps.filter((m: any) => {
+      const hasLinkedBooked =
+        (m.booking && bookingIdSet.has(String(m.booking))) ||
+        (Array.isArray(m.bookings) && m.bookings.some((bid: any) => bookingIdSet.has(String(bid))));
+      return !hasLinkedBooked;
+    });
+
+    if (uniqueMicroOps.length > 0) {
+      const microIds = uniqueMicroOps.map((m: any) => m._id);
+      const microCps = await CustomerPayment.find({ operation: { $in: microIds } })
+        .select('operation amount paidAmount status')
+        .lean();
+
+      const cpsByOp = new Map<string, any[]>();
+      for (const cp of microCps) {
+        const k = String(cp.operation);
+        const arr = cpsByOp.get(k) || [];
+        arr.push(cp);
+        cpsByOp.set(k, arr);
+      }
+
+      mappedMicro = uniqueMicroOps
+        .filter((m: any) => {
+          const cps = cpsByOp.get(String(m._id)) || [];
+          const totalReceived = cps.reduce((s, cp) => s + (Number(cp.paidAmount) || 0), 0);
+          const meta: any = m.microMeta || {};
+          const isUnpaidQuote = (meta.bookingMode === 'quote' || meta.isQuote === true) && totalReceived <= 0 && m.status === 'planning';
+          return !isUnpaidQuote;
+        })
+        .map((m: any) => {
+          const cps = cpsByOp.get(String(m._id)) || [];
+          const totalBilled = cps.reduce((s, cp) => s + (Number(cp.amount) || 0), 0) || Number(m.sellingPrice) || 0;
+          const totalReceived = cps.reduce((s, cp) => s + (Number(cp.paidAmount) || 0), 0);
+          const meta: any = m.microMeta || {};
+          const cust = m.customers?.[0] || m.customer || {};
+          const roster = Array.isArray(meta.travellers) ? meta.travellers : [];
+          const adults = Math.max(
+            1,
+            Number(meta.adultsCount ?? cust.adults) || 0,
+            roster.filter((t: any) => t.type !== 'child' && t.type !== 'infant').length
+          );
+          const children = Math.max(
+            0,
+            Number(meta.childrenCount ?? cust.children) || 0,
+            roster.filter((t: any) => t.type === 'child').length
+          );
+          const infants = Math.max(
+            0,
+            Number(meta.infantsCount ?? cust.infants) || 0,
+            roster.filter((t: any) => t.type === 'infant').length
+          );
+          const paxSum = adults + children + infants;
+          const targetPax = Math.max(paxSum, Number(meta.paxCount ?? cust.pax) || 0);
+          const resolvedAdults = targetPax > paxSum ? adults + (targetPax - paxSum) : adults;
+
+          let mappedStatus = 'pending';
+          if (m.status === 'cancelled') mappedStatus = 'cancelled';
+          else if (m.status === 'completed') mappedStatus = 'completed';
+          else if (m.status === 'vendor-confirmed') mappedStatus = 'vendor-confirmed';
+          else if (m.status === 'ready-to-go') mappedStatus = 'ready-to-go';
+          else if (m.status === 'in-progress') mappedStatus = 'in-progress';
+          else if (m.status === 'booked' || totalReceived > 0 || (meta.bookingMode === 'booking' && !meta.pendingFinanceApproval)) mappedStatus = 'confirmed';
+
+          const isVendorConfirmed =
+            m.status === 'vendor-confirmed' ||
+            m.status === 'ready-to-go' ||
+            ['in-progress', 'completed'].includes(m.status || '') ||
+            Boolean(m.voucherGenerated);
+
+          const coverImages = [
+            meta.heroImage,
+            ...(Array.isArray(meta.galleryImages) ? meta.galleryImages : []),
+          ].filter(Boolean);
+
+          const serviceTypes = Array.isArray(m.microServiceTypes) ? m.microServiceTypes : [];
+          const detailHref = m.publicToken
+            ? `/micro-booking/${m._id}?token=${m.publicToken}`
+            : `/micro-booking/${m._id}`;
+
+          return {
+            _id: m._id,
+            bookingId: m.operationId,
+            isMicroBooking: true,
+            microServiceTypes: serviceTypes,
+            publicToken: m.publicToken || '',
+            detailHref,
+            destination: { name: m.destination || meta.title || 'Custom Service' },
+            package: {
+              _id: String(m._id),
+              name: meta.title || m.destination || m.operationId || 'Micro Booking',
+              destination: { name: m.destination || '' },
+              customDestinationText: m.destination || '',
+              images: coverImages,
+            },
+            travelDate: m.travelDates?.start || m.createdAt,
+            returnDate: m.travelDates?.end || m.travelDates?.start || m.createdAt,
+            status: mappedStatus,
+            bookingStatus: mappedStatus,
+            operationStatus: m.status || null,
+            isVendorConfirmed,
+            totalAmount: totalBilled,
+            paidAmount: totalReceived,
+            travellers: {
+              adults: resolvedAdults,
+              children,
+              infants,
+            },
+            createdAt: m.createdAt,
+          };
+        });
+    }
+  }
+
+  const combined = [...enhanced, ...mappedMicro].sort(
+    (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
+  );
+
   res.status(200).json({
     status: 'success',
-    results: enhanced.length,
-    data: enhanced,
+    results: combined.length,
+    data: combined,
   });
 });
 
@@ -980,7 +1145,9 @@ export const getBookingById = asyncHandler(async (req: Request, res: Response) =
   }
 
   const isVendorConfirmed = operation?.status === 'vendor-confirmed' ||
+    operation?.status === 'ready-to-go' ||
     booking.bookingStatus === 'vendor-confirmed' ||
+    booking.bookingStatus === 'ready-to-go' ||
     ['in-progress', 'completed'].includes(operation?.status || '') ||
     Boolean(operation?.voucherGenerated);
 
@@ -1037,7 +1204,9 @@ export const getBookingVoucherData = asyncHandler(async (req: Request, res: Resp
   }
 
   const isConfirmed = operation.status === 'vendor-confirmed' ||
+    operation.status === 'ready-to-go' ||
     booking.bookingStatus === 'vendor-confirmed' ||
+    booking.bookingStatus === 'ready-to-go' ||
     ['in-progress', 'completed'].includes(operation.status) ||
     Boolean(operation.voucherGenerated);
 
@@ -1452,8 +1621,8 @@ export const updateBookingStatus = asyncHandler(async (req: Request, res: Respon
   await booking.save();
 
   // Handle Group Tour Slots Update only when crossing confirmed <-> cancelled boundaries
-  const becameConfirmed = bookingStatus === 'confirmed' && !['confirmed', 'staff-confirmed', 'vendor-confirmed', 'in-progress', 'completed'].includes(prevStatus);
-  const becameCancelled = bookingStatus === 'cancelled' && prevStatus !== 'cancelled' && ['confirmed', 'staff-confirmed', 'vendor-confirmed', 'in-progress', 'completed'].includes(prevStatus);
+  const becameConfirmed = bookingStatus === 'confirmed' && !['confirmed', 'staff-confirmed', 'vendor-confirmed', 'ready-to-go', 'in-progress', 'completed'].includes(prevStatus);
+  const becameCancelled = bookingStatus === 'cancelled' && prevStatus !== 'cancelled' && ['confirmed', 'staff-confirmed', 'vendor-confirmed', 'ready-to-go', 'in-progress', 'completed'].includes(prevStatus);
 
   if ((becameConfirmed || becameCancelled) && booking.departureId) {
     const pkg = await Package.findById(booking.package);

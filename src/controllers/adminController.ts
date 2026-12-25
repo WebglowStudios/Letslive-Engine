@@ -38,7 +38,7 @@ export const getDashboardStats = asyncHandler(async (_req: Request, res: Respons
     {
       $match: {
         $or: [
-          { bookingStatus: { $in: ['confirmed', 'completed', 'staff-confirmed', 'vendor-confirmed', 'in-progress'] } },
+          { bookingStatus: { $in: ['confirmed', 'completed', 'staff-confirmed', 'vendor-confirmed', 'ready-to-go', 'in-progress'] } },
           { paymentStatus: { $in: ['paid', 'partial'] } },
           { paidAmount: { $gt: 0 } },
         ],

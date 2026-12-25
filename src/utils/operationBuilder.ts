@@ -150,11 +150,16 @@ export async function autoCreateOperationFromBooking(bookingId: string | mongoos
       });
     }
 
-    // Carry over salesperson from Enquiry to Operation (never auto-assign sales staff to Ops)
-    if (populatedBooking.enquiry && !op.salesperson) {
-      const linkedEnquiry = await Enquiry.findById(populatedBooking.enquiry);
-      if (linkedEnquiry?.assignedTo) {
-        op.salesperson = (linkedEnquiry.assignedTo as any)._id || linkedEnquiry.assignedTo;
+    // Carry over salesperson from Enquiry (or Finance requester on direct manual booking) to Operation
+    if (!op.salesperson) {
+      if (populatedBooking.enquiry) {
+        const linkedEnquiry = await Enquiry.findById(populatedBooking.enquiry);
+        if (linkedEnquiry?.assignedTo) {
+          op.salesperson = (linkedEnquiry.assignedTo as any)._id || linkedEnquiry.assignedTo;
+          await op.save();
+        }
+      } else if ((populatedBooking as any).financeDetails?.requestedBy) {
+        op.salesperson = (populatedBooking as any).financeDetails.requestedBy;
         await op.save();
       }
     }

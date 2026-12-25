@@ -233,7 +233,7 @@ export const searchUniversal = asyncHandler(async (req: Request, res: Response) 
       stage = 'cancelled';
     } else if (operation?.status === 'completed') {
       stage = 'completed';
-    } else if (operation?.status === 'in-progress' || operation?.status === 'vendor-confirmed') {
+    } else if (operation?.status === 'in-progress' || operation?.status === 'vendor-confirmed' || operation?.status === 'ready-to-go') {
       stage = 'operations';
     }
 

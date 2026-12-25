@@ -6,7 +6,8 @@ import Enquiry from '../models/Enquiry.js';
 import Operation from '../models/Operation.js';
 import Review from '../models/Review.js';
 import EmployeeTarget from '../models/EmployeeTarget.js';
-import '../models/Booking.js'; // Side-effect import to ensure Schema is registered for populate
+import Booking from '../models/Booking.js';
+import CustomerPayment from '../models/CustomerPayment.js';
 import '../models/Package.js';
 import mongoose from 'mongoose';
 import { encryptPassword, decryptPassword } from '../utils/crypto.js';
@@ -318,7 +319,7 @@ export const getUserPerformance = asyncHandler(async (req: Request, res: Respons
   ]);
 
   const inquiriesManaged = enquiriesStats[0]?.totalManaged || 0;
-  const conversions = enquiriesStats[0]?.totalConverted || 0;
+  const enquiryConversions = enquiriesStats[0]?.totalConverted || 0;
 
   // 2a. Clients / Ops Handled — count operations WHERE THIS PERSON IS THE OPS HANDLER
   //     Uses `assignedTo` — this is purely about who is MANAGING the trip logistics
@@ -337,14 +338,12 @@ export const getUserPerformance = asyncHandler(async (req: Request, res: Respons
 
   const clientsHandled = opsHandledStats[0]?.clientsHandled || 0;
 
-  // 2b. Revenue, Profit & Incentives — count operations WHERE THIS PERSON IS THE SALESPERSON
-  //     Uses `salesperson` — this is purely about who CLOSED the sale / gets the credit
-  //     Falls back to `assignedTo` only for legacy operations on non-ops-only roles
+  // 2b. Revenue, Profit, Micro Bookings & Manual/Booking Conversions — credit SALESPERSON
+  //     Exclude unconfirmed Micro Quotes (operationCategory: 'micro', status: 'planning') from closed sales
   const isOpsOnlyRole = userProfile?.role === 'ops-staff' || userProfile?.role === 'ops-manager';
-  const salesMatch: Record<string, any> = isOpsOnlyRole
-    ? { salesperson: userId, status: { $ne: 'cancelled' } }
+  const salespersonFilter: Record<string, any> = isOpsOnlyRole
+    ? { salesperson: userId }
     : {
-        status: { $ne: 'cancelled' },
         $or: [
           { salesperson: userId },
           // Legacy fallback: if no salesperson is set, fall back to assignedTo
@@ -353,40 +352,148 @@ export const getUserPerformance = asyncHandler(async (req: Request, res: Respons
           { salesperson: null, assignedTo: userId },
         ],
       };
+
+  const salesMatch: Record<string, any> = {
+    ...salespersonFilter,
+    status: { $ne: 'cancelled' },
+    $nor: [{ operationCategory: 'micro', status: 'planning' }],
+  };
   if (dateFilter) salesMatch.createdAt = dateFilter;
 
-  const opsStats = await Operation.aggregate([
-    { $match: salesMatch },
-    {
-      $group: {
-        _id: null,
-        totalRevenue: { $sum: '$sellingPrice' },
-        totalProfit: { $sum: '$grossProfit' },
-        totalIncentives: { $sum: { $ifNull: ['$incentiveAmount', 0] } },
-        pendingIncentives: {
-          $sum: {
-            $cond: [
-              {
-                $and: [
-                  { $eq: ['$status', 'completed'] },
-                  { $eq: [{ $ifNull: ['$incentiveAmount', 'MISSING'] }, 'MISSING'] },
-                ],
-              },
-              1,
-              0,
-            ],
-          },
-        },
-      },
-    },
+  const microQuotesMatch: Record<string, any> = {
+    ...salespersonFilter,
+    operationCategory: 'micro',
+    status: 'planning',
+    ...(dateFilter ? { createdAt: dateFilter } : {}),
+  };
+
+  const [salesDocs, microQuotesCount] = await Promise.all([
+    Operation.find(salesMatch)
+      .select('_id operationId operationCategory status sellingPrice grossProfit incentiveAmount booking bookings')
+      .lean(),
+    Operation.countDocuments(microQuotesMatch),
   ]);
 
-  const revenueGenerated = opsStats[0]?.totalRevenue || 0;
-  const grossProfit = opsStats[0]?.totalProfit || 0;
+  const salesOpIds = salesDocs.map((o: any) => o._id);
+  const linkedBookingIds = Array.from(
+    new Set(
+      salesDocs.flatMap((o: any) => [
+        ...(o.booking ? [String(o.booking)] : []),
+        ...(Array.isArray(o.bookings) ? o.bookings.map((b: any) => String(b)) : []),
+      ])
+    )
+  ).map((bid) => new mongoose.Types.ObjectId(bid));
+
+  // Query confirmed Bookings (for manual booking detection + unlinked manual bookings) & CustomerPayments (for manual payments)
+  const isOnlineMethod = (m?: string) => {
+    const norm = String(m || '').trim().toLowerCase();
+    return norm === 'razorpay' || norm === 'razorpay_link' || norm === 'online';
+  };
+
+  const enquiryIdsForUser = await Enquiry.find({ assignedTo: userId }).distinct('_id');
+  const [linkedBookingsDocs, unlinkedManualBookingsCount, periodCustomerPayments] = await Promise.all([
+    linkedBookingIds.length > 0
+      ? Booking.find({ _id: { $in: linkedBookingIds }, bookingStatus: { $ne: 'cancelled' } })
+          .select('_id bookingSource paymentStatus bookingStatus paidAmount paymentFinanceStatus paymentHistory')
+          .lean()
+      : Promise.resolve([] as any[]),
+    Booking.countDocuments({
+      _id: { $nin: linkedBookingIds },
+      bookingSource: 'admin_manual',
+      bookingStatus: { $in: ['confirmed', 'staff-confirmed'] },
+      $or: [
+        { enquiry: { $in: enquiryIdsForUser } },
+        { 'financeDetails.requestedBy': userId },
+      ],
+      ...(dateFilter ? { createdAt: dateFilter } : {}),
+    }),
+    salesOpIds.length > 0
+      ? CustomerPayment.find({
+          operation: { $in: salesOpIds },
+          paidAmount: { $gt: 0 },
+          financeStatus: { $nin: ['pending_approval', 'rejected'] },
+        })
+          .select('operation booking paidAmount paymentMode paidDate updatedAt createdAt')
+          .lean()
+      : Promise.resolve([] as any[]),
+  ]);
+
+  const linkedBookingMap = new Map<string, any>();
+  linkedBookingsDocs.forEach((b: any) => linkedBookingMap.set(String(b._id), b));
+
+  // Track which operations have at least one approved manual/offline payment
+  const opsWithManualPayment = new Set<string>();
+  let manualPaymentsAmount = 0;
+  let manualPaymentsCount = 0;
+  const bookingIdsCoveredByCp = new Set<string>();
+
+  for (const cp of periodCustomerPayments) {
+    if (cp.booking) bookingIdsCoveredByCp.add(String(cp.booking));
+    if (!isOnlineMethod(cp.paymentMode)) {
+      opsWithManualPayment.add(String(cp.operation));
+      manualPaymentsAmount += Number(cp.paidAmount) || 0;
+      manualPaymentsCount += 1;
+    }
+  }
+
+  // Fallback for Booking.paymentHistory manual payments when CustomerPayment wasn't populated
+  for (const b of linkedBookingsDocs) {
+    if (bookingIdsCoveredByCp.has(String(b._id))) continue;
+    const manualHist = (b.paymentHistory || []).filter(
+      (h: any) =>
+        (!h.status || ['paid', 'success'].includes(String(h.status).toLowerCase())) &&
+        !isOnlineMethod(h.method)
+    );
+    if (manualHist.length > 0) {
+      manualPaymentsCount += manualHist.length;
+      manualPaymentsAmount += manualHist.reduce((s: number, h: any) => s + (Number(h.amount) || 0), 0);
+    }
+  }
+
+  let revenueGenerated = 0;
+  let grossProfit = 0;
+  let incentivesEarned = 0;
+  let pendingIncentives = 0;
+  let packageBookingsCount = 0;
+  let microBookingsCount = 0;
+  let microRevenue = 0;
+  let microProfit = 0;
+  let manualBookingsCount = unlinkedManualBookingsCount;
+
+  for (const op of salesDocs as any[]) {
+    const rev = Number(op.sellingPrice) || 0;
+    const prof = Number(op.grossProfit) || 0;
+    const inc = Number(op.incentiveAmount) || 0;
+    revenueGenerated += rev;
+    grossProfit += prof;
+    incentivesEarned += inc;
+    if (op.status === 'completed' && (op.incentiveAmount === undefined || op.incentiveAmount === null)) {
+      pendingIncentives += 1;
+    }
+
+    if (op.operationCategory === 'micro') {
+      microBookingsCount += 1;
+      microRevenue += rev;
+      microProfit += prof;
+    } else {
+      packageBookingsCount += 1;
+    }
+
+    const opBIds = [
+      ...(op.booking ? [String(op.booking)] : []),
+      ...(Array.isArray(op.bookings) ? op.bookings.map((b: any) => String(b)) : []),
+    ];
+    const hasManualBookingSrc = opBIds.some((bid) => linkedBookingMap.get(bid)?.bookingSource === 'admin_manual');
+    const hasManualPay = opsWithManualPayment.has(String(op._id));
+    if (hasManualBookingSrc || hasManualPay) {
+      manualBookingsCount += 1;
+    }
+  }
+
   const profitGenerated = grossProfit;
-  const incentivesEarned = opsStats[0]?.totalIncentives || 0;
-  const pendingIncentives = opsStats[0]?.pendingIncentives || 0;
   const netProfit = grossProfit - incentivesEarned;
+  const salesClosedCount = salesDocs.length;
+  const conversions = Math.max(salesClosedCount + unlinkedManualBookingsCount, enquiryConversions);
 
   // 3. Approved reviews entered by this employee within timeframe
   const reviewMatch: Record<string, any> = {
@@ -473,8 +580,7 @@ export const getUserPerformance = asyncHandler(async (req: Request, res: Respons
     }
   }
 
-  // Actual sales = number of operations WHERE THIS PERSON IS THE SALESPERSON (not ops handler)
-  const salesClosedCount = opsStats[0] ? (await Operation.countDocuments(salesMatch)) : 0;
+  // Actual sales = number of confirmed operations credited to this employee
   const salesAchieved = salesClosedCount;
   const isSalesAchieved = salesTarget > 0 ? salesAchieved >= salesTarget : null;
   const grossProfitTarget = targetDoc?.grossProfitTarget || 0;
@@ -537,17 +643,12 @@ export const getUserPerformance = asyncHandler(async (req: Request, res: Respons
     overallStatus,
   };
 
-  // Recent Converted Operations — show operations WHERE THIS PERSON IS THE SALESPERSON
-  // (same salesperson match as the revenue/profit query above)
-  const recentOpsMatch: Record<string, any> = isOpsOnlyRole
-    ? { salesperson: userId }
-    : {
-        $or: [
-          { salesperson: userId },
-          { salesperson: { $exists: false }, assignedTo: userId },
-          { salesperson: null, assignedTo: userId },
-        ],
-      };
+  // Recent Converted Operations — show confirmed operations WHERE THIS PERSON IS THE SALESPERSON
+  const recentOpsMatch: Record<string, any> = {
+    ...salespersonFilter,
+    status: { $ne: 'cancelled' },
+    $nor: [{ operationCategory: 'micro', status: 'planning' }],
+  };
   if (dateFilter) recentOpsMatch.createdAt = dateFilter;
   const recentOperations = await Operation.find(recentOpsMatch)
     .sort({ createdAt: -1 })
@@ -603,6 +704,15 @@ export const getUserPerformance = asyncHandler(async (req: Request, res: Respons
       quarter: period === 'quarterly' ? quarter : undefined,
       inquiriesManaged,
       conversions,
+      enquiryConversions,
+      manualBookingsCount,
+      manualPaymentsCount,
+      manualPaymentsAmount,
+      packageBookingsCount,
+      microBookingsCount,
+      microRevenue,
+      microProfit,
+      microQuotesCount,
       clientsHandled,
       revenueGenerated,
       profitGenerated,

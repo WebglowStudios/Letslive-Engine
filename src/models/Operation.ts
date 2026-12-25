@@ -54,7 +54,7 @@ export interface IOperation extends Document {
   grossProfit: number;
   profitPercentage: number;
   incentiveAmount?: number;
-  status: 'planning' | 'booked' | 'vendor-confirmed' | 'in-progress' | 'completed' | 'cancelled';
+  status: 'planning' | 'booked' | 'vendor-confirmed' | 'ready-to-go' | 'in-progress' | 'completed' | 'cancelled';
   operationCategory?: 'package' | 'micro';
   microServiceTypes?: string[];
   publicToken?: string;
@@ -146,7 +146,7 @@ export interface IOperation extends Document {
     incentiveAmount: { type: Number },
     status: {
       type: String,
-      enum: ['planning', 'booked', 'vendor-confirmed', 'in-progress', 'completed', 'cancelled'],
+      enum: ['planning', 'booked', 'vendor-confirmed', 'ready-to-go', 'in-progress', 'completed', 'cancelled'],
       default: 'planning',
     },
     operationCategory: {

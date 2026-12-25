@@ -779,7 +779,7 @@ export const getAllEnquiries = asyncHandler(async (req: Request, res: Response) 
       .sort({ createdAt: 1 })
       .lean(),
     Operation.find({ enquiry: { $in: enquiryIds }, operationCategory: 'micro' })
-      .select('_id operationId status sellingPrice enquiry createdAt microMeta destination')
+      .select('_id operationId status sellingPrice enquiry createdAt microMeta microServiceTypes destination')
       .sort({ createdAt: 1 })
       .lean(),
   ]);
@@ -815,7 +815,19 @@ export const getAllEnquiries = asyncHandler(async (req: Request, res: Response) 
       obj.packageName = latest.name;
     }
     obj.linkedBookings = bookingsByEnquiry.get(eid) || [];
-    obj.linkedMicroOperations = microsByEnquiry.get(eid) || [];
+    const enqMicros = microsByEnquiry.get(eid) || [];
+    obj.linkedMicroOperations = enqMicros;
+    const activeMicroServices = Array.from(
+      new Set(
+        enqMicros
+          .filter((m: any) => m.status !== 'cancelled')
+          .flatMap((m: any) => (Array.isArray(m.microServiceTypes) ? m.microServiceTypes : []))
+          .filter(Boolean)
+      )
+    );
+    if (activeMicroServices.length > 0) {
+      obj.microServices = activeMicroServices;
+    }
     return obj;
   });
 

@@ -1,4 +1,5 @@
 import mongoose, { Schema, Document, Model } from 'mongoose';
+import { IVendorPaymentEntry, vendorPaymentEntrySchema } from './VendorPaymentEntry.js';
 
 export interface IOperationAccommodation extends Document {
   operation: mongoose.Types.ObjectId;
@@ -16,6 +17,7 @@ export interface IOperationAccommodation extends Document {
   vendorName: string;
   vendorCost: number;
   paidAmount: number;
+  paymentHistory?: IVendorPaymentEntry[];
   sellingPrice: number;
   paymentStatus: 'pending' | 'paid' | 'partial';
   paymentDueDate?: Date;
@@ -52,6 +54,7 @@ const schema = new Schema<IOperationAccommodation>(
     vendorName: { type: String, default: '' },
     vendorCost: { type: Number, default: 0 },
     paidAmount: { type: Number, default: 0 },
+    paymentHistory: { type: [vendorPaymentEntrySchema], default: [] },
     sellingPrice: { type: Number, default: 0 },
     paymentStatus: { type: String, enum: ['pending', 'paid', 'partial'], default: 'pending' },
     paymentDueDate: { type: Date },

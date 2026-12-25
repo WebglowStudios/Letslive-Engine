@@ -64,6 +64,7 @@ export const processApproval = asyncHandler(async (req: Request, res: Response) 
       
       const method = booking.financeDetails?.mode || 'Unknown';
       const transactionId = booking.financeDetails?.transactionId || '';
+      const requesterId = booking.financeDetails?.requestedBy;
       
       // Update payment history
       booking.paymentHistory.push({
@@ -73,21 +74,29 @@ export const processApproval = asyncHandler(async (req: Request, res: Response) 
         date: new Date(),
         status: 'paid',
       });
-      
-      // Clear finance details payload after successful approval
-      booking.financeDetails = undefined;
 
       // Save approved paidAmount before Operation creation/sync so autoCreateOperationFromBooking
-      // sees the updated totals and never double-creates or double-syncs installments.
+      // sees the updated totals and reads requesterId if needed.
       const existingOp = await Operation.findOne({
         $or: [{ bookings: booking._id }, { booking: booking._id }],
-      }).select('_id').lean();
-
-      await booking.save();
+      });
 
       if (!existingOp) {
-        await autoCreateOperationFromBooking(String(booking._id));
+        await booking.save();
+        const createdOp = await autoCreateOperationFromBooking(String(booking._id));
+        booking.financeDetails = undefined;
+        await booking.save();
+        if (createdOp && requesterId && !createdOp.salesperson) {
+          createdOp.salesperson = requesterId;
+          await createdOp.save();
+        }
       } else {
+        booking.financeDetails = undefined;
+        await booking.save();
+        if (requesterId && !existingOp.salesperson) {
+          existingOp.salesperson = requesterId;
+          await existingOp.save();
+        }
         await syncBookingPaymentToOperation(booking._id, approvedAmount, method, transactionId);
       }
 
@@ -310,13 +319,13 @@ export const processApproval = asyncHandler(async (req: Request, res: Response) 
           const [otherBookingOnEnq, otherConfirmedMicro] = await Promise.all([
             Booking.exists({
               enquiry: op.enquiry,
-              bookingStatus: { $in: ['confirmed', 'staff-confirmed', 'vendor-confirmed', 'completed', 'in-progress'] },
+              bookingStatus: { $in: ['confirmed', 'staff-confirmed', 'vendor-confirmed', 'ready-to-go', 'completed', 'in-progress'] },
             }),
             Operation.exists({
               enquiry: op.enquiry,
               operationCategory: 'micro',
               _id: { $ne: op._id },
-              status: { $in: ['booked', 'vendor-confirmed', 'in-progress', 'completed'] },
+              status: { $in: ['booked', 'vendor-confirmed', 'ready-to-go', 'in-progress', 'completed'] },
             }),
           ]);
           const hasOtherConverted = Boolean(otherApprovedExists || otherBookingOnEnq || otherConfirmedMicro);
