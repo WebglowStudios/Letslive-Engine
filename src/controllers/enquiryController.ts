@@ -2897,6 +2897,10 @@ export const importEnquiries = asyncHandler(async (req: Request, res: Response) 
     const destination = detectDestinationFromLead(rawDest, adName, campaignName, formName, defaultDestination);
 
     // Determine platform / source / channel
+    const VALID_CHANNELS = [
+      'instagram', 'facebook', 'google', 'referral', 'repeat',
+      'walk-in', 'website', 'whatsapp', 'phone', 'excel_import', 'other',
+    ];
     const platformRaw = (lead.platform || lead.source || lead.channel || '').toString().toLowerCase().trim();
     let resolvedSource: 'website' | 'whatsapp' | 'phone' | 'walk-in' | 'instagram' | 'facebook' | 'google' | 'referral' | 'other' = 'other';
     let resolvedChannel = defaultChannel || 'other';
@@ -2910,14 +2914,32 @@ export const importEnquiries = asyncHandler(async (req: Request, res: Response) 
     } else if (platformRaw.includes('google')) {
       resolvedSource = 'google';
       resolvedChannel = 'google';
-    } else if (platformRaw.includes('website')) {
+    } else if (platformRaw.includes('website') || platformRaw === 'web') {
       resolvedSource = 'website';
       resolvedChannel = 'website';
-    } else if (platformRaw.includes('whatsapp')) {
+    } else if (platformRaw.includes('whatsapp') || platformRaw === 'wa') {
       resolvedSource = 'whatsapp';
       resolvedChannel = 'whatsapp';
+    } else if (platformRaw.includes('phone') || platformRaw.includes('call')) {
+      resolvedSource = 'phone';
+      resolvedChannel = 'phone';
+    } else if (platformRaw.includes('referral') || platformRaw.includes('refer')) {
+      resolvedSource = 'referral';
+      resolvedChannel = 'referral';
+    } else if (platformRaw.includes('walk-in') || platformRaw.includes('walkin') || platformRaw.includes('walk in')) {
+      resolvedSource = 'walk-in';
+      resolvedChannel = 'walk-in';
+    } else if (platformRaw.includes('repeat')) {
+      resolvedSource = 'other';
+      resolvedChannel = 'repeat';
+    } else if (platformRaw.includes('excel') || platformRaw.includes('spreadsheet') || platformRaw.includes('csv')) {
+      resolvedChannel = 'excel_import';
     } else if (defaultSource && ['website', 'whatsapp', 'phone', 'walk-in', 'instagram', 'facebook', 'google', 'referral', 'other'].includes(defaultSource)) {
       resolvedSource = defaultSource as any;
+    }
+
+    if (!VALID_CHANNELS.includes(resolvedChannel)) {
+      resolvedChannel = 'other';
     }
 
     // Status and Priority resolution

@@ -212,7 +212,7 @@ const enquirySchema = new Schema<IEnquiry>(
     microServices: [{ type: String }],
     channel: {
       type: String,
-      enum: ['instagram', 'facebook', 'google', 'referral', 'repeat', 'walk-in', 'website', 'whatsapp', 'phone', 'other'],
+      enum: ['instagram', 'facebook', 'google', 'referral', 'repeat', 'walk-in', 'website', 'whatsapp', 'phone', 'excel_import', 'other'],
     },
     callLog: [
       {
