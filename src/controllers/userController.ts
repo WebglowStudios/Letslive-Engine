@@ -652,7 +652,6 @@ export const getUserPerformance = asyncHandler(async (req: Request, res: Respons
   if (dateFilter) recentOpsMatch.createdAt = dateFilter;
   const recentOperations = await Operation.find(recentOpsMatch)
     .sort({ createdAt: -1 })
-    .limit(8)
     .populate({
       path: 'booking',
       select: 'bookingId totalAmount primaryTraveller user travellersDetails',

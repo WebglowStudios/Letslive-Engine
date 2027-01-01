@@ -1214,10 +1214,13 @@ export const getBookingVoucherData = asyncHandler(async (req: Request, res: Resp
     throw new AppError('Voucher is not yet available. It will be unlocked once vendors are confirmed by operations.', 400);
   }
 
-  const [transports, accommodations, activities] = await Promise.all([
+  const [transports, accommodations, activities, customerPayments] = await Promise.all([
     OperationTransport.find({ operation: operation._id }).sort({ 'legs.0.date': 1, createdAt: 1 }).lean(),
     OperationAccommodation.find({ operation: operation._id }).sort({ checkIn: 1, createdAt: 1 }).lean(),
     OperationActivity.find({ operation: operation._id }).sort({ date: 1, createdAt: 1 }).lean(),
+    operation.operationCategory === 'micro'
+      ? (await import('../models/CustomerPayment.js')).default.find({ operation: operation._id }).sort({ dueDate: 1, createdAt: 1 }).lean()
+      : Promise.resolve([]),
   ]);
 
   const pkg = booking.package as any;
@@ -1294,6 +1297,7 @@ export const getBookingVoucherData = asyncHandler(async (req: Request, res: Resp
     return {
       airline: resolvedAirline,
       flightNumber: leg.flightNumber || t.flightNumber || '',
+      logoUrl: t.logoUrl || '',
       pnr: leg.pnr || t.pnr || '',
       vehicleType: leg.vehicleType || '',
       vehicleNumber: leg.vehicleNumber || '',
@@ -1332,6 +1336,7 @@ export const getBookingVoucherData = asyncHandler(async (req: Request, res: Resp
       const entry = {
         airline: f.airline || (f.type === 'train' ? 'Railway' : 'Flight'),
         flightNumber: f.flightNumber || f.flightNo || '',
+        logoUrl: f.logoUrl || '',
         pnr: f.pnr || '',
         day: dayNum,
         tripDay: dayNum ? `Day ${dayNum}` : '',
@@ -1406,6 +1411,18 @@ export const getBookingVoucherData = asyncHandler(async (req: Request, res: Resp
     hasPolicies,
     dateChangeHistory: booking.dateChangeHistory,
     travellersDetails: bkgDetails,
+    operationCategory: operation.operationCategory,
+    ...(operation.operationCategory === 'micro'
+      ? {
+          microPayload: {
+            op: operation.toObject ? operation.toObject() : operation,
+            transports,
+            accommodations,
+            activities,
+            customerPayments,
+          },
+        }
+      : {}),
   };
 
   res.status(200).json({

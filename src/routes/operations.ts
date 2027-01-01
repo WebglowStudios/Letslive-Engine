@@ -9,6 +9,7 @@ import {
   addCustomerPayment, updateCustomerPayment, deleteCustomerPayment, notifyCustomerPayment, splitCustomerPayment, allotCustomerPaymentAdvance,
   getFinanceOverview, getUrgentPayments, getSalespersonStats, addOperationPassenger,
   getCustomAirports, saveCustomAirport,
+  getCustomAirlines, saveCustomAirline,
 } from '../controllers/operationController.js';
 import { getInstallmentDetails, createInstallmentOrder, verifyInstallmentPayment } from '../controllers/installmentPaymentController.js';
 
@@ -30,6 +31,10 @@ router.get('/salesperson/stats', requirePermission('dashboard.view'), getSalespe
 // Custom Airports Directory (before /:id)
 router.get('/custom-airports', getCustomAirports);
 router.post('/custom-airports', saveCustomAirport);
+
+// Custom Airlines Directory (before /:id)
+router.get('/custom-airlines', getCustomAirlines);
+router.post('/custom-airlines', saveCustomAirline);
 
 // Operations
 router.get('/', getOperations);

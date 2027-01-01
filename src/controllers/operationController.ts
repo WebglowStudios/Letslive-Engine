@@ -11,6 +11,7 @@ import OperationActivity from '../models/OperationActivity.js';
 import VendorPayment from '../models/VendorPayment.js';
 import CustomerPayment from '../models/CustomerPayment.js';
 import CustomAirport from '../models/CustomAirport.js';
+import CustomAirline from '../models/CustomAirline.js';
 import mongoose from 'mongoose';
 import { asyncHandler } from '../middleware/asyncHandler.js';
 import { AppError } from '../middleware/errorHandler.js';
@@ -21,6 +22,48 @@ import { ensureVendorInDirectory, inferVendorTypeFromTransport } from '../utils/
 
 const SALES_ONLY_ROLES = new Set(['sales-staff', 'sales-manager']);
 const OPS_ONLY_ROLES = new Set(['ops-staff']);
+
+async function resolveMissingTransportLogos(transports: any[]): Promise<void> {
+  if (!Array.isArray(transports) || transports.length === 0) return;
+  const needsHydration = transports.some(
+    (t) => (t?.type === 'flight' || !t?.type) && !String(t?.logoUrl || t?.details?.logoUrl || '').trim()
+  );
+  if (!needsHydration) return;
+
+  const customAirlines = await CustomAirline.find({ localImage: { $exists: true, $ne: '' } })
+    .sort({ updatedAt: -1 })
+    .lean();
+  if (customAirlines.length === 0) return;
+
+  for (const t of transports) {
+    if (!t || (t.type && t.type !== 'flight')) continue;
+    const directLogo = String(t.logoUrl || t.details?.logoUrl || '').trim();
+    if (directLogo) {
+      t.logoUrl = directLogo;
+      continue;
+    }
+    const rawName = String(t.airline || t.legs?.[0]?.airline || t.title || '').trim().toLowerCase();
+    const rawNum = String(t.flightNumber || t.legs?.[0]?.flightNumber || '').trim().toUpperCase();
+    const prefixMatch = rawNum.match(/^([A-Z0-9]{2,3})[\s-]?\d+/);
+    const iataPrefix = prefixMatch ? prefixMatch[1].toLowerCase() : '';
+
+    const matched = customAirlines.find((ca) => {
+      const caName = String(ca.name || '').trim().toLowerCase();
+      const caCode = String(ca.code || '').trim().toLowerCase();
+      const aliases = Array.isArray(ca.aliases) ? ca.aliases.map((a) => String(a || '').trim().toLowerCase()) : [];
+      if (rawName && caName && (rawName.includes(caName) || caName.includes(rawName) || aliases.some((al) => al.length > 1 && rawName.includes(al)))) {
+        return true;
+      }
+      if (iataPrefix && (caCode === iataPrefix || aliases.includes(iataPrefix))) {
+        return true;
+      }
+      return false;
+    });
+    if (matched?.localImage) {
+      t.logoUrl = matched.localImage;
+    }
+  }
+}
 
 async function validateOperationAssignees(assignedTo?: unknown, salesperson?: unknown) {
   if (assignedTo) {
@@ -552,6 +595,8 @@ export const getOperationById = asyncHandler(async (req: Request, res: Response)
     }
     return obj;
   });
+
+  await resolveMissingTransportLogos(hydratedTransports);
 
   res.status(200).json({ status: 'success', data: { operation: operationWithLiveData, transports: hydratedTransports, accommodations, activities, vendorPayments, customerPayments } });
 
@@ -3419,6 +3464,48 @@ export const getPublicMicroOperation = asyncHandler(async (req: Request, res: Re
         : ['booked', 'vendor-confirmed', 'ready-to-go', 'in-progress', 'completed'].includes(operation.status))
   );
 
+  const mappedTransports = transports.map((t: any) => {
+    const safeDetails = { ...(t.details || {}) };
+    if (!isPaymentDone) {
+      delete safeDetails.pnr;
+      delete safeDetails.ticketUrl;
+      delete safeDetails.confirmationNo;
+    }
+    const legPnrs = Array.isArray(t.legs)
+      ? Array.from(new Set(t.legs.map((lg: any) => String(lg?.pnr || '').trim()).filter(Boolean)))
+      : [];
+    const legTicketUrl = Array.isArray(t.legs)
+      ? String(t.legs.find((lg: any) => lg?.ticketUrl)?.ticketUrl || '').trim()
+      : '';
+    const safeLegs = Array.isArray(t.legs)
+      ? t.legs.map((lg: any) => {
+          if (isPaymentDone) return lg;
+          return { ...lg, pnr: '', ticketUrl: '' };
+        })
+      : [];
+    if (!isPaymentDone && Array.isArray(safeDetails.legs)) {
+      safeDetails.legs = safeDetails.legs.map((lg: any) => ({ ...lg, pnr: '', ticketUrl: '' }));
+    }
+    return {
+      _id: t._id,
+      type: t.type,
+      title: t.title,
+      airline: t.airline,
+      flightNumber: t.flightNumber,
+      pnr: isPaymentDone ? (t.pnr || safeDetails.pnr || legPnrs.join(' · ') || '') : '',
+      referenceCode: isPaymentDone ? (t.referenceCode || t.pnr || safeDetails.pnr || legPnrs[0] || '') : '',
+      ticketUrl: isPaymentDone ? (t.ticketUrl || safeDetails.ticketUrl || legTicketUrl || '') : '',
+      sellingPrice: t.sellingPrice,
+      serviceDate: t.serviceDate,
+      optionGroup: t.optionGroup,
+      logoUrl: t.logoUrl || safeDetails.logoUrl || '',
+      details: safeDetails,
+      legs: safeLegs,
+    };
+  });
+
+  await resolveMissingTransportLogos(mappedTransports);
+
   // Return strictly customer-safe fields (no vendor costs, vendor names, or profit margins)
   // Gate PNR, booking reference codes, and downloadable ticket links behind completed payment.
   res.status(200).json({
@@ -3442,39 +3529,7 @@ export const getPublicMicroOperation = asyncHandler(async (req: Request, res: Re
         microMeta: operation.microMeta || {},
         createdAt: operation.createdAt,
       },
-      transports: transports.map((t: any) => {
-        const safeDetails = { ...(t.details || {}) };
-        if (!isPaymentDone) {
-          delete safeDetails.pnr;
-          delete safeDetails.ticketUrl;
-          delete safeDetails.confirmationNo;
-        }
-        const safeLegs = Array.isArray(t.legs)
-          ? t.legs.map((lg: any) => {
-              if (isPaymentDone) return lg;
-              return { ...lg, pnr: '', ticketUrl: '' };
-            })
-          : [];
-        if (!isPaymentDone && Array.isArray(safeDetails.legs)) {
-          safeDetails.legs = safeDetails.legs.map((lg: any) => ({ ...lg, pnr: '', ticketUrl: '' }));
-        }
-        return {
-          _id: t._id,
-          type: t.type,
-          title: t.title,
-          airline: t.airline,
-          flightNumber: t.flightNumber,
-          pnr: isPaymentDone ? t.pnr : '',
-          referenceCode: isPaymentDone ? t.referenceCode : '',
-          ticketUrl: isPaymentDone ? (t.ticketUrl || '') : '',
-          sellingPrice: t.sellingPrice,
-          serviceDate: t.serviceDate,
-          optionGroup: t.optionGroup,
-          logoUrl: t.logoUrl,
-          details: safeDetails,
-          legs: safeLegs,
-        };
-      }),
+      transports: mappedTransports,
       accommodations: accommodations.map((a: any) => {
         const safeDetails = { ...(a.details || {}) };
         if (!isPaymentDone) {
@@ -3569,6 +3624,62 @@ export const saveCustomAirport = asyncHandler(async (req: Request, res: Response
         city,
         name: name || `${city} Airport`,
         country: country || 'Custom',
+        ...(userId ? { createdBy: userId } : {}),
+      },
+    },
+    { upsert: true, new: true, setDefaultsOnInsert: true }
+  ).lean();
+
+  res.status(201).json({
+    status: 'success',
+    data: saved,
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//  CUSTOM AIRLINES DIRECTORY (GLOBAL MANUAL SAVE FOR FLIGHT LOGOS)
+// ═══════════════════════════════════════════════════════════════════════════════
+
+export const getCustomAirlines = asyncHandler(async (_req: Request, res: Response) => {
+  const airlines = await CustomAirline.find()
+    .sort({ updatedAt: -1 })
+    .select('name code localImage primaryColor accentColor aliases createdAt updatedAt')
+    .lean();
+
+  res.json({
+    status: 'success',
+    data: airlines,
+  });
+});
+
+export const saveCustomAirline = asyncHandler(async (req: Request, res: Response) => {
+  const name = String(req.body?.name || '').trim().slice(0, 120);
+  const rawCode = String(req.body?.code || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
+  const code = rawCode || name.replace(/[^A-Za-z0-9]/g, '').slice(0, 2).toUpperCase() || 'FL';
+  const localImage = String(req.body?.localImage || req.body?.logoUrl || '').trim();
+  const primaryColor = String(req.body?.primaryColor || '#004d5e').trim() || '#004d5e';
+  const accentColor = String(req.body?.accentColor || '#F5A623').trim() || '#F5A623';
+  const rawAliases = Array.isArray(req.body?.aliases) ? req.body.aliases : [];
+  const aliases = Array.from(
+    new Set([name.toLowerCase(), code.toLowerCase(), ...rawAliases.map((a: any) => String(a || '').trim().toLowerCase())].filter(Boolean))
+  );
+
+  if (!name) {
+    throw new AppError('Airline name is required', 400);
+  }
+
+  const userId = (req as Request & { user?: { _id?: mongoose.Types.ObjectId } }).user?._id;
+
+  const saved = await CustomAirline.findOneAndUpdate(
+    { name: new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') },
+    {
+      $set: {
+        name,
+        code,
+        ...(localImage ? { localImage } : {}),
+        primaryColor,
+        accentColor,
+        aliases,
         ...(userId ? { createdBy: userId } : {}),
       },
     },
