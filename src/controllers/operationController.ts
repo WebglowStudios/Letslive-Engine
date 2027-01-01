@@ -3402,8 +3402,16 @@ export const getPublicMicroOperation = asyncHandler(async (req: Request, res: Re
 
   const totalBilled = customerPayments.reduce((s, cp) => s + (cp.amount || 0), 0) || operation.sellingPrice || 0;
   const totalPaid = customerPayments.reduce((s, cp) => s + (cp.paidAmount || 0), 0);
+  const pendingAmount = Math.max(0, totalBilled - totalPaid);
+  const isPaymentDone = Boolean(
+    operation.status !== 'cancelled' &&
+      (totalBilled > 0
+        ? totalPaid >= totalBilled
+        : ['booked', 'vendor-confirmed', 'ready-to-go', 'in-progress', 'completed'].includes(operation.status))
+  );
 
   // Return strictly customer-safe fields (no vendor costs, vendor names, or profit margins)
+  // Gate PNR, booking reference codes, and downloadable ticket links behind completed payment.
   res.status(200).json({
     status: 'success',
     data: {
@@ -3419,54 +3427,87 @@ export const getPublicMicroOperation = asyncHandler(async (req: Request, res: Re
         travelDates: operation.travelDates,
         sellingPrice: totalBilled,
         totalPaid,
-        pendingAmount: Math.max(0, totalBilled - totalPaid),
+        pendingAmount,
+        isPaymentDone,
         status: operation.status,
         microMeta: operation.microMeta || {},
         createdAt: operation.createdAt,
       },
-      transports: transports.map((t: any) => ({
-        _id: t._id,
-        type: t.type,
-        title: t.title,
-        airline: t.airline,
-        flightNumber: t.flightNumber,
-        pnr: t.pnr,
-        referenceCode: t.referenceCode,
-        sellingPrice: t.sellingPrice,
-        serviceDate: t.serviceDate,
-        optionGroup: t.optionGroup,
-        logoUrl: t.logoUrl,
-        details: t.details || {},
-        legs: t.legs || [],
-      })),
-      accommodations: accommodations.map((a: any) => ({
-        _id: a._id,
-        type: a.type,
-        name: a.name,
-        area: a.area,
-        roomCategory: a.roomCategory,
-        mealPlan: a.mealPlan,
-        checkIn: a.checkIn,
-        checkOut: a.checkOut,
-        nights: a.nights,
-        rooms: a.rooms,
-        confirmationNumber: a.confirmationNumber,
-        sellingPrice: a.sellingPrice,
-        optionGroup: a.optionGroup,
-        details: a.details || {},
-      })),
-      activities: activities.map((act: any) => ({
-        _id: act._id,
-        serviceCategory: act.serviceCategory || act.details?.microServiceType || 'activity',
-        title: act.title,
-        description: act.description,
-        date: act.date,
-        duration: act.duration,
-        referenceCode: act.referenceCode,
-        sellingPrice: act.sellingPrice,
-        optionGroup: act.optionGroup,
-        details: act.details || {},
-      })),
+      transports: transports.map((t: any) => {
+        const safeDetails = { ...(t.details || {}) };
+        if (!isPaymentDone) {
+          delete safeDetails.pnr;
+          delete safeDetails.ticketUrl;
+          delete safeDetails.confirmationNo;
+        }
+        const safeLegs = Array.isArray(t.legs)
+          ? t.legs.map((lg: any) => {
+              if (isPaymentDone) return lg;
+              return { ...lg, pnr: '', ticketUrl: '' };
+            })
+          : [];
+        if (!isPaymentDone && Array.isArray(safeDetails.legs)) {
+          safeDetails.legs = safeDetails.legs.map((lg: any) => ({ ...lg, pnr: '', ticketUrl: '' }));
+        }
+        return {
+          _id: t._id,
+          type: t.type,
+          title: t.title,
+          airline: t.airline,
+          flightNumber: t.flightNumber,
+          pnr: isPaymentDone ? t.pnr : '',
+          referenceCode: isPaymentDone ? t.referenceCode : '',
+          ticketUrl: isPaymentDone ? (t.ticketUrl || '') : '',
+          sellingPrice: t.sellingPrice,
+          serviceDate: t.serviceDate,
+          optionGroup: t.optionGroup,
+          logoUrl: t.logoUrl,
+          details: safeDetails,
+          legs: safeLegs,
+        };
+      }),
+      accommodations: accommodations.map((a: any) => {
+        const safeDetails = { ...(a.details || {}) };
+        if (!isPaymentDone) {
+          delete safeDetails.confirmationNo;
+          delete safeDetails.ticketUrl;
+        }
+        return {
+          _id: a._id,
+          type: a.type,
+          name: a.name,
+          area: a.area,
+          roomCategory: a.roomCategory,
+          mealPlan: a.mealPlan,
+          checkIn: a.checkIn,
+          checkOut: a.checkOut,
+          nights: a.nights,
+          rooms: a.rooms,
+          confirmationNumber: isPaymentDone ? a.confirmationNumber : '',
+          sellingPrice: a.sellingPrice,
+          optionGroup: a.optionGroup,
+          details: safeDetails,
+        };
+      }),
+      activities: activities.map((act: any) => {
+        const safeDetails = { ...(act.details || {}) };
+        if (!isPaymentDone) {
+          delete safeDetails.ticketUrl;
+          delete safeDetails.referenceCode;
+        }
+        return {
+          _id: act._id,
+          serviceCategory: act.serviceCategory || act.details?.microServiceType || 'activity',
+          title: act.title,
+          description: act.description,
+          date: act.date,
+          duration: act.duration,
+          referenceCode: isPaymentDone ? act.referenceCode : '',
+          sellingPrice: act.sellingPrice,
+          optionGroup: act.optionGroup,
+          details: safeDetails,
+        };
+      }),
       customerPayments: customerPayments.map((cp: any) => ({
         _id: cp._id,
         milestone: cp.milestone,
