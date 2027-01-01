@@ -2521,7 +2521,16 @@ async function syncMicroServiceChildren(params: {
     // Preserve Ops-managed vendor/cost/payment/tax fields if omitted from the quote/package form
     const vName = s.vendorName !== undefined ? String(s.vendorName || '').trim() : String(prev?.vendorName || '').trim();
     const vCost = s.vendorCost !== undefined ? (Number(s.vendorCost) || 0) : (Number(prev?.vendorCost) || 0);
-    const sPrice = Number(s.sellingPrice) || 0;
+    const rawSelling = Number(s.sellingPrice);
+    const fallbackUnitPrice = Number(details.unitSellingPrice) || 0;
+    const detailUnit = String(details.priceUnit || 'group').toLowerCase();
+    const detailMult = detailUnit === 'couple' ? Math.max(1, Math.ceil(paxCount / 2)) : (detailUnit === 'group' || detailUnit === 'family') ? 1 : Math.max(1, paxCount);
+    const sPrice =
+      Number.isFinite(rawSelling) && rawSelling > 0
+        ? rawSelling
+        : fallbackUnitPrice > 0
+          ? Math.round(fallbackUnitPrice * detailMult)
+          : (Number(details.sellingPrice) || 0);
     const refCode = String(
       s.referenceCode ||
       details.pnr ||
