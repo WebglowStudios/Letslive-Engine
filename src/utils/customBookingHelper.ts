@@ -5,6 +5,7 @@ import CustomerPayment from '../models/CustomerPayment.js';
 import Enquiry from '../models/Enquiry.js';
 import Package from '../models/Package.js';
 import { autoCreateOperationFromBooking, syncEnquiryOnBookingPaymentSuccess } from './operationBuilder.js';
+import { redeemCoinsAtomically } from '../services/coinService.js';
 
 const PLACEHOLDER_TRAVELLER_REGEX = /^(?:guest|traveller|passenger)\s+\d+$/i;
 
@@ -57,7 +58,7 @@ export function findMatchingTravellerIndex(existingList: any[], candidate: any):
 export async function findActiveBookingForCustomPackage(packageId: string | mongoose.Types.ObjectId) {
   return Booking.findOne({
     package: packageId,
-    bookingStatus: { $ne: 'cancelled' },
+    bookingStatus: { $nin: ['cancelled', 'eliminated'] },
     $or: [
       { paidAmount: { $gt: 0 } },
       { bookingStatus: { $in: ['confirmed', 'staff-confirmed', 'vendor-confirmed', 'ready-to-go', 'in-progress', 'completed'] } },
@@ -151,8 +152,8 @@ export async function buildGroupBookingSummary(
 }
 
 /**
- * Splits/updates an Operation's CustomerPayment schedule when a Razorpay payment lands.
- * Ensures each member payment creates a clean paid card and deducts from the Balance card.
+ * Splits/updates an Operation's CustomerPayment schedule when a payment lands.
+ * Ensures each member / payment-mode leg creates a clean paid card and deducts from the Balance card.
  */
 async function syncCustomGroupPaymentToOperation(
   operationId: mongoose.Types.ObjectId,
@@ -160,21 +161,28 @@ async function syncCustomGroupPaymentToOperation(
   isMultiBookingOp: boolean,
   creditedAmount: number,
   totalAmountDelta: number,
-  razorpayPaymentId: string,
-  payerName: string
+  txnId: string,
+  payerName: string,
+  paymentMethod = 'razorpay'
 ) {
   if (creditedAmount <= 0 && totalAmountDelta <= 0) return;
 
   // Idempotency against CustomerPayment
-  if (creditedAmount > 0) {
+  if (creditedAmount > 0 && txnId) {
     const existingByTxn = await CustomerPayment.findOne({
       operation: operationId,
-      transactionId: razorpayPaymentId,
+      transactionId: txnId,
     });
     if (existingByTxn) return;
   }
 
-  const labelName = payerName ? `${payerName} (Group Payment)` : 'Group Payment';
+  const isCoins = paymentMethod === 'coins';
+  const labelName = isCoins
+    ? (payerName ? `${payerName} (Let's Live Coins)` : "Paid via Let's Live Coins")
+    : (payerName ? `${payerName} (Group Payment)` : 'Online Payment');
+  const remarkText = isCoins
+    ? `Settled via Let's Live Coins${payerName ? ` by ${payerName}` : ''}`
+    : `Paid online by ${payerName || 'traveller'}`;
 
   // If this payment came from adding an unbilled extra person (`totalAmountDelta > 0`),
   // record their paid portion separately and add any unpaid difference without shrinking
@@ -190,11 +198,11 @@ async function syncCustomGroupPaymentToOperation(
         amount: paidAgainstDelta,
         paidAmount: paidAgainstDelta,
         paidDate: new Date(),
-        paymentMode: 'razorpay',
-        transactionId: razorpayPaymentId,
+        paymentMode: paymentMethod,
+        transactionId: txnId,
         status: 'paid',
         financeStatus: 'approved',
-        remarks: `Paid online by ${payerName || 'traveller'}`,
+        remarks: remarkText,
       });
     }
     const unpaidDelta = Math.max(0, totalAmountDelta - paidAgainstDelta);
@@ -244,20 +252,41 @@ async function syncCustomGroupPaymentToOperation(
         amount: remaining,
         paidAmount: remaining,
         paidDate: new Date(),
-        paymentMode: 'razorpay',
-        transactionId: razorpayPaymentId,
+        paymentMode: paymentMethod,
+        transactionId: txnId,
         status: 'paid',
         financeStatus: 'approved',
         dueDate: cp.dueDate,
-        remarks: `Paid online by ${payerName || 'traveller'}`,
+        remarks: remarkText,
+      });
+      remaining = 0;
+    } else if (remaining < pendingOnCard && (cp.paidAmount || 0) > 0 && isCoins) {
+      // Preserve clean split between cash already paid on cp and this Coins leg
+      cp.amount = cp.amount - remaining;
+      if (cp.paidAmount >= cp.amount) cp.status = 'paid';
+      await cp.save();
+
+      await CustomerPayment.create({
+        operation: operationId,
+        booking: bookingId,
+        milestone: labelName,
+        category: cp.category || 'all',
+        amount: remaining,
+        paidAmount: remaining,
+        paidDate: new Date(),
+        paymentMode: 'coins',
+        transactionId: txnId,
+        status: 'paid',
+        financeStatus: 'approved',
+        remarks: remarkText,
       });
       remaining = 0;
     } else {
       const toPay = Math.min(pendingOnCard, remaining);
       cp.paidAmount = (cp.paidAmount || 0) + toPay;
       cp.paidDate = new Date();
-      cp.paymentMode = 'razorpay';
-      cp.transactionId = razorpayPaymentId;
+      cp.paymentMode = paymentMethod;
+      cp.transactionId = txnId;
       cp.financeStatus = 'approved';
       if (cp.paidAmount >= cp.amount) {
         cp.status = 'paid';
@@ -278,11 +307,11 @@ async function syncCustomGroupPaymentToOperation(
       amount: remaining,
       paidAmount: remaining,
       paidDate: new Date(),
-      paymentMode: 'razorpay',
-      transactionId: razorpayPaymentId,
+      paymentMode: paymentMethod,
+      transactionId: txnId,
       status: 'paid',
       financeStatus: 'approved',
-      remarks: `Paid online by ${payerName || 'traveller'}`,
+      remarks: remarkText,
     });
   }
 }
@@ -290,6 +319,8 @@ async function syncCustomGroupPaymentToOperation(
 export interface ApplyPaymentResult {
   alreadyProcessed: boolean;
   creditedAmount: number;
+  coinsRedeemed: number;
+  coinTransactionId?: string;
   booking: IBooking;
   appliedJoiner: IPendingJoiner | null;
   justConfirmed: boolean;
@@ -298,26 +329,42 @@ export interface ApplyPaymentResult {
 }
 
 /**
- * Atomically & idempotently applies a verified/captured Razorpay payment to a Booking,
- * merges any pending co-traveller joiner details (only on payment success), and keeps
+ * Atomically & idempotently applies a verified/captured Razorpay and/or Let's Live Coins
+ * payment to a Booking, merges any pending co-traveller joiner details, and keeps
  * Operation, CustomerPayments, and Enquiry totals synchronized under one booking.
  */
 export async function applySuccessfulBookingPayment(params: {
   booking: IBooking;
-  razorpayPaymentId: string;
+  razorpayPaymentId?: string;
+  razorpayOrderId?: string;
   amountINR: number;
+  coinsINR?: number;
+  coinUserId?: string;
+  coinIdempotencyKey?: string;
   joinToken?: string;
 }): Promise<ApplyPaymentResult> {
-  const { booking, razorpayPaymentId, amountINR, joinToken } = params;
+  const {
+    booking,
+    razorpayPaymentId = '',
+    razorpayOrderId = '',
+    amountINR,
+    coinsINR = 0,
+    coinUserId,
+    coinIdempotencyKey,
+    joinToken,
+  } = params;
+
+  const primaryTxnId = razorpayPaymentId || coinIdempotencyKey || '';
 
   // 1. Idempotency guard against duplicate verify + webhook calls
-  const alreadyRecorded = (booking.paymentHistory || []).some(
-    (p) => p.transactionId === razorpayPaymentId
-  );
+  const alreadyRecorded = primaryTxnId
+    ? (booking.paymentHistory || []).some((p) => p.transactionId === primaryTxnId)
+    : false;
   if (alreadyRecorded) {
     return {
       alreadyProcessed: true,
       creditedAmount: 0,
+      coinsRedeemed: 0,
       booking,
       appliedJoiner: null,
       justConfirmed: false,
@@ -418,59 +465,236 @@ export async function applySuccessfulBookingPayment(params: {
     || booking.contactEmail
     || '';
 
-  // 3. Apply payment amount safely (never exceed booking totalAmount due to MDR)
+  // 3. Apply Coins (if requested & verified) + Cash payment safely (claim Booking FIRST to eliminate verify+webhook & double-click races)
   const bookingDue = Math.max(0, booking.totalAmount - (booking.paidAmount || 0));
-  const isConcurrentOverpayment = bookingDue === 0 && amountINR > 0;
-  const creditedAmount = bookingDue > 0 && amountINR > bookingDue ? bookingDue : amountINR;
+  const rawCash = Math.max(0, Math.round(Number(amountINR) || 0));
+  const requestedCoins = Math.max(0, Math.round(Number(coinsINR) || 0));
+  const allowedCoins = Math.min(requestedCoins, Math.max(0, bookingDue - Math.min(rawCash, bookingDue)));
 
-  if (isConcurrentOverpayment) {
+  // Deterministic claim key: Razorpay payments lock on razorpayPaymentId; 100% coin checkouts lock on paid state snapshot
+  const resolvedIdempotencyKey =
+    coinIdempotencyKey ||
+    (razorpayPaymentId
+      ? `bk:${booking._id}:${razorpayPaymentId}`
+      : `bk_full:${booking._id}:paid_${Math.round(booking.paidAmount || 0)}:${allowedCoins}`);
+
+  // For Razorpay payments, atomically reserve the razorpayPaymentId on paymentHistory BEFORE debiting any Coins
+  // so concurrent /verify + webhook calls never both run redeemCoinsAtomically.
+  let razorpayClaimed = false;
+  if (razorpayPaymentId) {
+    const preClaim = await Booking.findOneAndUpdate(
+      {
+        _id: booking._id,
+        'paymentHistory.transactionId': { $ne: razorpayPaymentId },
+      },
+      {
+        $push: {
+          paymentHistory: {
+            amount: 0,
+            method: 'razorpay',
+            transactionId: razorpayPaymentId,
+            date: new Date(),
+            status: 'pending_claim',
+            payerName: payerName || undefined,
+            payerEmail: payerEmail || undefined,
+          },
+        },
+      },
+      { new: true }
+    );
+    if (!preClaim) {
+      return {
+        alreadyProcessed: true,
+        creditedAmount: 0,
+        coinsRedeemed: 0,
+        booking,
+        appliedJoiner: null,
+        justConfirmed: false,
+        payerName,
+        payerEmail,
+      };
+    }
+    razorpayClaimed = true;
+  }
+
+  let redeemedCoins = 0;
+  let coinTxId = '';
+  if (allowedCoins > 0 && coinUserId) {
+    let coinRes: any;
+    try {
+      coinRes = await redeemCoinsAtomically({
+        userId: coinUserId,
+        requestedCoins: allowedCoins,
+        targetType: 'booking',
+        bookingId: booking._id,
+        bookingRef: booking.bookingId || String(booking._id).slice(-6).toUpperCase(),
+        gatewayOrderId: razorpayOrderId,
+        gatewayPaymentId: razorpayPaymentId,
+        checkoutKind: rawCash > 0 ? 'checkout_split' : 'checkout_full',
+        reason:
+          rawCash > 0
+            ? `Split payment (₹${allowedCoins.toLocaleString('en-IN')} Coins + ₹${rawCash.toLocaleString('en-IN')} Razorpay) for Booking #${booking.bookingId || String(booking._id).slice(-6).toUpperCase()}`
+            : `100% Coin payment for Booking #${booking.bookingId || String(booking._id).slice(-6).toUpperCase()}`,
+        idempotencyKey: resolvedIdempotencyKey,
+      });
+    } catch (coinErr) {
+      if (razorpayClaimed && razorpayPaymentId) {
+        await Booking.updateOne(
+          { _id: booking._id },
+          { $pull: { paymentHistory: { transactionId: razorpayPaymentId, status: 'pending_claim' } } }
+        ).catch(() => {});
+      }
+      throw coinErr;
+    }
+    if (coinRes.alreadyProcessed && rawCash === 0) {
+      return {
+        alreadyProcessed: true,
+        creditedAmount: 0,
+        coinsRedeemed: 0,
+        booking,
+        appliedJoiner: null,
+        justConfirmed: false,
+        payerName,
+        payerEmail,
+      };
+    }
+    redeemedCoins = coinRes.redeemedCoins;
+    coinTxId = coinRes.transaction?.transactionId || '';
+
+    if (redeemedCoins < allowedCoins && rawCash > 0) {
+      const shortfall = allowedCoins - redeemedCoins;
+      const warnMsg = `⚠️ Coin wallet balance was insufficient at Razorpay capture (requested ₹${allowedCoins.toLocaleString('en-IN')}, redeemed ₹${redeemedCoins.toLocaleString('en-IN')}, shortfall ₹${shortfall.toLocaleString('en-IN')}). Cash portion ₹${rawCash.toLocaleString('en-IN')} credited cleanly.`;
+      booking.specialRequests = [booking.specialRequests, warnMsg].filter(Boolean).join('\n');
+    }
+  }
+
+  const remainingDueAfterCoins = Math.max(0, bookingDue - redeemedCoins);
+  const isConcurrentOverpayment = bookingDue === 0 && rawCash > 0;
+  const creditedCash = remainingDueAfterCoins > 0 && rawCash > remainingDueAfterCoins ? remainingDueAfterCoins : rawCash;
+  if (remainingDueAfterCoins > 0 && rawCash > remainingDueAfterCoins) {
+    console.warn(`[PARTIAL OVERPAYMENT CLAMP] Booking #${booking.bookingId || booking._id}: rawCash=₹${rawCash}, remainingDueAfterCoins=₹${remainingDueAfterCoins}`);
+  }
+  const creditedAmount = creditedCash + redeemedCoins;
+
+  if (isConcurrentOverpayment && razorpayPaymentId) {
     const refCode = booking.bookingId || String(booking._id).slice(-6).toUpperCase();
-    const warnMsg = `⚠️ Concurrent / overpayment of ₹${creditedAmount.toLocaleString('en-IN')} received via Razorpay (${razorpayPaymentId}) after Booking #${refCode} was already fully paid.`;
+    const warnMsg = `⚠️ Concurrent / overpayment of ₹${rawCash.toLocaleString('en-IN')} received via Razorpay (${razorpayPaymentId}) after Booking #${refCode} was already fully paid.`;
     booking.specialRequests = [booking.specialRequests, warnMsg].filter(Boolean).join('\n');
     console.warn(`[OVERPAYMENT ALERT] ${warnMsg}`);
   }
 
-  const paymentEntry = {
-    amount: creditedAmount,
-    method: 'razorpay',
-    transactionId: razorpayPaymentId,
-    date: new Date(),
-    status: 'success',
-    payerName: payerName || undefined,
-    payerEmail: payerEmail || undefined,
-  };
+  const newEntries: any[] = [];
+  if (redeemedCoins > 0 && coinTxId) {
+    newEntries.push({
+      amount: redeemedCoins,
+      method: 'coins',
+      transactionId: coinTxId,
+      date: new Date(),
+      status: 'success',
+      payerName: payerName || undefined,
+      payerEmail: payerEmail || undefined,
+    });
+  }
+  if (creditedCash > 0 || (razorpayPaymentId && isConcurrentOverpayment)) {
+    newEntries.push({
+      amount: creditedCash,
+      method: 'razorpay',
+      transactionId: razorpayPaymentId,
+      date: new Date(),
+      status: 'success',
+      payerName: payerName || undefined,
+      payerEmail: payerEmail || undefined,
+    });
+  }
 
-  // Atomically claim razorpayPaymentId on the Booking document so concurrent verify + webhook calls cannot double-credit
+  if (newEntries.length === 0) {
+    if (razorpayClaimed) {
+      await Booking.updateOne({ _id: booking._id }, { $pull: { paymentHistory: { transactionId: razorpayPaymentId, status: 'pending_claim' } } }).catch(() => {});
+    }
+    return {
+      alreadyProcessed: false,
+      creditedAmount: 0,
+      coinsRedeemed: 0,
+      booking,
+      appliedJoiner,
+      justConfirmed: false,
+      payerName,
+      payerEmail,
+    };
+  }
+
+  // Finalize payment entries atomically on Booking
   const newPaidAmount = (booking.paidAmount || 0) + creditedAmount;
   const wasConfirmed = booking.bookingStatus === 'confirmed';
   const nextPaymentStatus = newPaidAmount >= booking.totalAmount ? 'paid' : 'partial';
   const nextBookingStatus = booking.bookingStatus === 'pending' ? 'confirmed' : booking.bookingStatus;
+  const dedupeKey = razorpayPaymentId || coinTxId;
 
-  const atomicUpdated = await Booking.findOneAndUpdate(
-    {
-      _id: booking._id,
-      'paymentHistory.transactionId': { $ne: razorpayPaymentId },
-    },
-    {
-      $push: { paymentHistory: paymentEntry },
-      $inc: { paidAmount: creditedAmount },
-      $set: {
-        paymentStatus: nextPaymentStatus,
-        bookingStatus: nextBookingStatus,
-        totalAmount: booking.totalAmount,
-        travellersDetails: booking.travellersDetails,
-        travellers: booking.travellers,
-        pendingJoiners: booking.pendingJoiners,
-        specialRequests: booking.specialRequests,
+  let atomicUpdated: any = null;
+  if (razorpayClaimed && razorpayPaymentId) {
+    // Update the reserved pending_claim entry in place (never double-credits) and push coins entry if split
+    const coinsEntryList = redeemedCoins > 0 && coinTxId
+      ? [{
+          amount: redeemedCoins,
+          method: 'coins',
+          transactionId: coinTxId,
+          date: new Date(),
+          status: 'success',
+          payerName: payerName || undefined,
+          payerEmail: payerEmail || undefined,
+        }]
+      : [];
+    atomicUpdated = await Booking.findOneAndUpdate(
+      {
+        _id: booking._id,
+        'paymentHistory': { $elemMatch: { transactionId: razorpayPaymentId, status: 'pending_claim' } },
       },
-    },
-    { new: true }
-  );
+      {
+        ...(coinsEntryList.length > 0 ? { $push: { paymentHistory: { $each: coinsEntryList } } } : {}),
+        $inc: { paidAmount: creditedAmount },
+        $set: {
+          'paymentHistory.$.amount': creditedCash,
+          'paymentHistory.$.status': 'success',
+          paymentStatus: nextPaymentStatus,
+          bookingStatus: nextBookingStatus,
+          totalAmount: booking.totalAmount,
+          travellersDetails: booking.travellersDetails,
+          travellers: booking.travellers,
+          pendingJoiners: booking.pendingJoiners,
+          specialRequests: booking.specialRequests,
+        },
+      },
+      { new: true }
+    );
+  } else {
+    atomicUpdated = await Booking.findOneAndUpdate(
+      {
+        _id: booking._id,
+        paidAmount: booking.paidAmount || 0,
+        'paymentHistory.transactionId': { $ne: dedupeKey },
+      },
+      {
+        $push: { paymentHistory: { $each: newEntries } },
+        $inc: { paidAmount: creditedAmount },
+        $set: {
+          paymentStatus: nextPaymentStatus,
+          bookingStatus: nextBookingStatus,
+          totalAmount: booking.totalAmount,
+          travellersDetails: booking.travellersDetails,
+          travellers: booking.travellers,
+          pendingJoiners: booking.pendingJoiners,
+          specialRequests: booking.specialRequests,
+        },
+      },
+      { new: true }
+    );
+  }
 
   if (!atomicUpdated) {
     return {
       alreadyProcessed: true,
       creditedAmount: 0,
+      coinsRedeemed: 0,
       booking,
       appliedJoiner: null,
       justConfirmed: false,
@@ -517,8 +741,8 @@ export async function applySuccessfulBookingPayment(params: {
 
     if (!existingOp) {
       const createdOp = await autoCreateOperationFromBooking(booking._id);
-      // Tag the initial paid CustomerPayment card with transactionId & approved finance status
-      if (createdOp) {
+      // Tag the initial paid CustomerPayment card if autoCreate didn't resolve a txnId
+      if (createdOp && razorpayPaymentId) {
         const firstPaidCard = await CustomerPayment.findOne({
           operation: createdOp._id,
           booking: booking._id,
@@ -561,23 +785,46 @@ export async function applySuccessfulBookingPayment(params: {
         await existingOp.save();
       }
 
-      await syncCustomGroupPaymentToOperation(
-        existingOp._id,
-        booking._id,
-        (existingOp.bookings?.length || 0) > 1,
-        creditedAmount,
-        appliedJoiner?.totalAmountDelta || 0,
-        razorpayPaymentId,
-        payerName
-      );
+      const deltaAmt = appliedJoiner?.totalAmountDelta || 0;
+      const isMultiOp = (existingOp.bookings?.length || 0) > 1;
+      if (redeemedCoins > 0 && coinTxId) {
+        const coinDeltaPortion = Math.min(deltaAmt, redeemedCoins);
+        await syncCustomGroupPaymentToOperation(
+          existingOp._id,
+          booking._id,
+          isMultiOp,
+          redeemedCoins,
+          coinDeltaPortion,
+          coinTxId,
+          payerName,
+          'coins'
+        );
+      }
+      if (creditedCash > 0 && razorpayPaymentId) {
+        const cashDeltaPortion = Math.max(0, deltaAmt - Math.min(deltaAmt, redeemedCoins));
+        await syncCustomGroupPaymentToOperation(
+          existingOp._id,
+          booking._id,
+          isMultiOp,
+          creditedCash,
+          cashDeltaPortion,
+          razorpayPaymentId,
+          payerName,
+          'razorpay'
+        );
+      }
 
       // Record co-traveller payment on linked Enquiry without changing bookingRef/unifiedBookingId
       if (booking.enquiry && appliedJoiner) {
         const refCode = booking.bookingId || String(booking._id).slice(-6).toUpperCase();
         const isBalancePay = appliedJoiner.intent === 'pay-balance';
+        const modeSummary =
+          redeemedCoins > 0 && creditedCash > 0
+            ? `₹${creditedCash.toLocaleString('en-IN')} Razorpay + ₹${redeemedCoins.toLocaleString('en-IN')} Coins`
+            : (redeemedCoins > 0 ? "Let's Live Coins" : 'Razorpay');
         const noteText = isBalancePay
-          ? `${payerName || 'Customer'} paid ₹${creditedAmount.toLocaleString('en-IN')} toward pending balance of Booking #${refCode} (Total paid: ₹${booking.paidAmount.toLocaleString('en-IN')} / ₹${booking.totalAmount.toLocaleString('en-IN')}).`
-          : `${payerName || 'Co-traveller'} joined group booking #${refCode} and paid ₹${creditedAmount.toLocaleString('en-IN')} (Total paid: ₹${booking.paidAmount.toLocaleString('en-IN')} / ₹${booking.totalAmount.toLocaleString('en-IN')}).`;
+          ? `${payerName || 'Customer'} paid ₹${creditedAmount.toLocaleString('en-IN')} (${modeSummary}) toward pending balance of Booking #${refCode} (Total paid: ₹${booking.paidAmount.toLocaleString('en-IN')} / ₹${booking.totalAmount.toLocaleString('en-IN')}).`
+          : `${payerName || 'Co-traveller'} joined group booking #${refCode} and paid ₹${creditedAmount.toLocaleString('en-IN')} (${modeSummary}). Total paid: ₹${booking.paidAmount.toLocaleString('en-IN')} / ₹${booking.totalAmount.toLocaleString('en-IN')}.`;
         const timelineTitle = isBalancePay
           ? `Balance payment received on Booking #${refCode}`
           : `${payerName || 'Co-traveller'} joined Booking #${refCode}`;
@@ -591,12 +838,13 @@ export async function applySuccessfulBookingPayment(params: {
             timeline: {
               type: 'system',
               title: timelineTitle,
-              description: `Paid ₹${creditedAmount.toLocaleString('en-IN')} via Razorpay${payerName ? ` (${payerName})` : ''}. Total paid: ₹${booking.paidAmount.toLocaleString('en-IN')} of ₹${booking.totalAmount.toLocaleString('en-IN')}.`,
+              description: `Paid ₹${creditedAmount.toLocaleString('en-IN')} via ${modeSummary}${payerName ? ` (${payerName})` : ''}. Total paid: ₹${booking.paidAmount.toLocaleString('en-IN')} of ₹${booking.totalAmount.toLocaleString('en-IN')}.`,
               date: new Date(),
               meta: {
                 bookingId: booking._id,
                 payerName,
                 creditedAmount,
+                coinsRedeemed: redeemedCoins,
                 totalPaid: booking.paidAmount,
                 totalAmount: booking.totalAmount,
               },
@@ -610,6 +858,8 @@ export async function applySuccessfulBookingPayment(params: {
   return {
     alreadyProcessed: false,
     creditedAmount,
+    coinsRedeemed: redeemedCoins,
+    coinTransactionId: coinTxId || undefined,
     booking,
     appliedJoiner,
     justConfirmed,

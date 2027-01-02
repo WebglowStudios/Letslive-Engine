@@ -105,8 +105,45 @@ export async function autoCreateOperationFromBooking(bookingId: string | mongoos
     // Auto-generate Customer Payments (Installments)
     const total = populatedBooking.totalAmount || 0;
     const paid = populatedBooking.paidAmount || 0;
+    const historyEntries = Array.isArray(populatedBooking.paymentHistory)
+      ? populatedBooking.paymentHistory.filter((h: any) => !h.status || ['paid', 'success'].includes(String(h.status).toLowerCase()))
+      : [];
+    const historySum = historyEntries.reduce((s: number, h: any) => s + (Number(h.amount) || 0), 0);
 
-    if (paid >= total && total > 0) {
+    if (paid > 0 && historyEntries.length > 0 && Math.abs(historySum - paid) <= 1) {
+      for (const h of historyEntries) {
+        const amt = Number(h.amount) || 0;
+        if (amt <= 0) continue;
+        const isCoins = String(h.method || '').toLowerCase() === 'coins';
+        await CustomerPayment.create({
+          operation: op._id,
+          booking: populatedBooking._id,
+          milestone: isCoins
+            ? "Paid via Let's Live Coins"
+            : (paid >= total ? 'Full Payment' : 'Advance Deposit'),
+          category: 'all',
+          amount: amt,
+          paidAmount: amt,
+          paidDate: h.date || new Date(),
+          paymentMode: h.method || 'razorpay',
+          transactionId: h.transactionId || '',
+          status: 'paid',
+          financeStatus: 'approved',
+          remarks: h.payerName ? `Paid online by ${h.payerName}` : '',
+        });
+      }
+      if (total > paid) {
+        await CustomerPayment.create({
+          operation: op._id,
+          booking: populatedBooking._id,
+          milestone: 'Balance Payment',
+          category: 'all',
+          amount: total - paid,
+          paidAmount: 0,
+          status: 'upcoming',
+        });
+      }
+    } else if (paid >= total && total > 0) {
       // Full payment
       await CustomerPayment.create({
         operation: op._id,

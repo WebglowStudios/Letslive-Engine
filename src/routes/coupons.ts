@@ -5,26 +5,29 @@ import {
   getCoupon,
   updateCoupon,
   deleteCoupon,
-  validateCoupon
+  validateCoupon,
+  getBestAutoApplyCoupon,
 } from '../controllers/couponController.js';
-import { protect, roleCheck } from '../middleware/auth.js';
+import { adminOnly, optionalProtect, protect, staffOnly } from '../middleware/auth.js';
 
 const router = express.Router();
 
-// Public route for checkout validation
-router.post('/validate', validateCoupon);
+// Public / logged-in route for checkout validation & auto-apply lookup
+router.post('/validate', optionalProtect, validateCoupon);
+router.post('/auto-apply', optionalProtect, getBestAutoApplyCoupon);
 
-// Admin-only routes for management
+// Staff+ can view & request discount codes (<= 10% self-approved; > 10% requires Accounts/Admin approval)
 router.use(protect);
-router.use(roleCheck('admin', 'super-admin')); // adjust roles if necessary
 
-router.route('/')
-  .get(getCoupons)
-  .post(createCoupon);
+router
+  .route('/')
+  .get(staffOnly, getCoupons)
+  .post(staffOnly, createCoupon);
 
-router.route('/:id')
-  .get(getCoupon)
-  .put(updateCoupon)
-  .delete(deleteCoupon);
+router
+  .route('/:id')
+  .get(staffOnly, getCoupon)
+  .put(adminOnly, updateCoupon)
+  .delete(adminOnly, deleteCoupon);
 
 export default router;

@@ -939,7 +939,7 @@ export const getEnquiryById = asyncHandler(async (req: Request, res: Response) =
         Booking.find({
           $or: customerMatchClauses,
           enquiry: { $ne: enquiry._id },
-          bookingStatus: { $ne: 'cancelled' },
+          bookingStatus: { $nin: ['cancelled', 'eliminated'] },
         })
           .select('_id bookingId package destination enquiry travelDate totalAmount paidAmount bookingStatus paymentStatus paymentFinanceStatus createdAt')
           .populate('package', 'name slug customDestinationText')

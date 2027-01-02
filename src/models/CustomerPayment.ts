@@ -11,7 +11,7 @@ export interface ICustomerPayment extends Document {
   paidAmount: number;
   paymentMode: string;
   transactionId: string;
-  status: 'upcoming' | 'paid' | 'overdue' | 'partial';
+  status: 'upcoming' | 'paid' | 'overdue' | 'partial' | 'cancelled';
   financeStatus: 'none' | 'pending_approval' | 'approved' | 'rejected';
   financeDetails?: { paidAmount: number; mode: string; transactionId: string; remarks: string; requestedBy?: mongoose.Types.ObjectId };
   requestedBy?: mongoose.Types.ObjectId;
@@ -37,7 +37,7 @@ const customerPaymentSchema = new Schema<ICustomerPayment>(
     transactionId: { type: String, default: '' },
     status: {
       type: String,
-      enum: ['upcoming', 'paid', 'overdue', 'partial'],
+      enum: ['upcoming', 'paid', 'overdue', 'partial', 'cancelled'],
       default: 'upcoming',
     },
     financeStatus: {
@@ -63,6 +63,9 @@ const customerPaymentSchema = new Schema<ICustomerPayment>(
 
 // Auto-detect status
 customerPaymentSchema.pre('save', function () {
+  if (this.status === 'cancelled') {
+    return;
+  }
   if (this.amount > 0 && this.paidAmount >= this.amount) {
     this.status = 'paid';
   } else if (this.paidAmount > 0 && this.paidAmount < this.amount) {

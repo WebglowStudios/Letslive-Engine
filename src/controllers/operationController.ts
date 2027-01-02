@@ -340,7 +340,7 @@ export const getOperations = asyncHandler(async (req: Request, res: Response) =>
 
   // Attach live payment totals from actual CustomerPayments (not stale stored fields)
   const opsWithLiveData = await Promise.all(operations.map(async (op) => {
-    const cps = await CustomerPayment.find({ operation: op._id });
+    const cps = (await CustomerPayment.find({ operation: op._id })).filter((cp) => cp.status !== 'cancelled');
     const totalBilled = cps.reduce((sum, cp) => sum + (cp.amount || 0), 0);
     const totalReceived = cps.reduce((sum, cp) => sum + (cp.paidAmount || 0), 0);
     const pendingAmount = Math.max(0, totalBilled - totalReceived);
@@ -481,15 +481,15 @@ export const getOperations = asyncHandler(async (req: Request, res: Response) =>
 export const getOperationById = asyncHandler(async (req: Request, res: Response) => {
   const operation = await Operation.findById(req.params.id).populate({
     path: 'bookings',
-    select: 'bookingId brand totalAmount paidAmount paymentStatus paymentHistory travellersDetails primaryTraveller travellers dateChangeHistory package selectedHotelOptions hotelUpgradeTotal',
+    select: 'bookingId user brand totalAmount paidAmount paymentStatus paymentHistory travellersDetails primaryTraveller travellers dateChangeHistory package selectedHotelOptions hotelUpgradeTotal taxInvoice cancellationRequest',
     populate: [
-      { path: 'package', select: 'name slug isCustom description itinerary inclusions exclusions priceUnit adultCount childCount isInternational visaIncluded flightsIncluded trainsIncluded hideTrainInfo mergeHotelAndActivity flightPrice landCost hotelPrice activityPrice transferPrice activityAndTransportPrice extraMealsIncluded extraMealsCount extraMealsPrice visaPrice trainPrice cruiseIncluded cruisePrice flights stays' }
+      { path: 'package', select: 'name slug isCustom description itinerary inclusions exclusions priceUnit adultCount childCount isInternational visaIncluded flightsIncluded trainsIncluded hideTrainInfo mergeHotelAndActivity flightPrice landCost hotelPrice activityPrice transferPrice activityAndTransportPrice extraMealsIncluded extraMealsCount extraMealsPrice visaPrice trainPrice cruiseIncluded cruisePrice flights stays cancellationConfig' }
     ]
   }).populate({
     path: 'booking',
-    select: 'bookingId brand totalAmount paidAmount paymentStatus paymentHistory travellersDetails primaryTraveller travellers dateChangeHistory package selectedHotelOptions hotelUpgradeTotal taxInvoice',
+    select: 'bookingId user brand totalAmount paidAmount paymentStatus paymentHistory travellersDetails primaryTraveller travellers dateChangeHistory package selectedHotelOptions hotelUpgradeTotal taxInvoice cancellationRequest',
     populate: [
-      { path: 'package', select: 'name slug isCustom description itinerary inclusions exclusions priceUnit adultCount childCount isInternational visaIncluded flightsIncluded trainsIncluded hideTrainInfo mergeHotelAndActivity flightPrice landCost hotelPrice activityPrice transferPrice activityAndTransportPrice extraMealsIncluded extraMealsCount extraMealsPrice visaPrice trainPrice cruiseIncluded cruisePrice flights stays' }
+      { path: 'package', select: 'name slug isCustom description itinerary inclusions exclusions priceUnit adultCount childCount isInternational visaIncluded flightsIncluded trainsIncluded hideTrainInfo mergeHotelAndActivity flightPrice landCost hotelPrice activityPrice transferPrice activityAndTransportPrice extraMealsIncluded extraMealsCount extraMealsPrice visaPrice trainPrice cruiseIncluded cruisePrice flights stays cancellationConfig' }
     ]
   }).populate('package', 'name slug isCustom description itinerary inclusions exclusions priceUnit isInternational visaIncluded flightsIncluded trainsIncluded hideTrainInfo mergeHotelAndActivity flightPrice landCost hotelPrice activityPrice transferPrice activityAndTransportPrice extraMealsIncluded extraMealsCount extraMealsPrice visaPrice trainPrice cruiseIncluded cruisePrice flights stays').populate('assignedTo', 'firstName lastName email').populate('salesperson', 'firstName lastName email');
   if (!operation) throw new AppError('Operation not found', 404);
@@ -510,9 +510,10 @@ export const getOperationById = asyncHandler(async (req: Request, res: Response)
     CustomerPayment.find({ operation: operation._id }).sort({ dueDate: 1 }).populate('booking', 'bookingId primaryTraveller'),
   ]);
 
-  // Calculate live financial totals from actual CustomerPayments (same as getOperations list does)
-  const totalBilled = customerPayments.reduce((sum, cp) => sum + (cp.amount || 0), 0);
-  const totalReceived = customerPayments.reduce((sum, cp) => sum + (cp.paidAmount || 0), 0);
+  // Calculate live financial totals from actual active CustomerPayments (same as getOperations list does)
+  const activeCustomerPayments = customerPayments.filter((cp) => cp.status !== 'cancelled');
+  const totalBilled = activeCustomerPayments.reduce((sum, cp) => sum + (cp.amount || 0), 0);
+  const totalReceived = activeCustomerPayments.reduce((sum, cp) => sum + (cp.paidAmount || 0), 0);
   const pendingPayment = Math.max(0, totalBilled - totalReceived);
   const effectiveSelling = totalBilled > 0 ? totalBilled : (operation.sellingPrice || 0);
   const vendorCost = operation.totalVendorCost || 0;
@@ -736,6 +737,7 @@ export const recalculateOperation = asyncHandler(async (req: Request, res: Respo
   let totalCustomerReceived = 0;
 
   for (const cp of customerPayments) {
+    if (cp.status === 'cancelled') continue;
     totalCustomerBilled += (cp.amount || 0);
     totalCustomerReceived += (cp.paidAmount || 0);
 
@@ -3469,6 +3471,7 @@ export const getPublicMicroOperation = asyncHandler(async (req: Request, res: Re
     if (!isPaymentDone) {
       delete safeDetails.pnr;
       delete safeDetails.ticketUrl;
+      delete safeDetails.ticketCode;
       delete safeDetails.confirmationNo;
     }
     const legPnrs = Array.isArray(t.legs)
@@ -3579,6 +3582,7 @@ export const getPublicMicroOperation = asyncHandler(async (req: Request, res: Re
         paidAmount: cp.paidAmount,
         status: cp.status,
         financeStatus: cp.financeStatus || 'none',
+        pendingFinanceAmount: cp.financeStatus === 'pending_approval' ? Number(cp.financeDetails?.paidAmount) || 0 : 0,
         paymentMode: cp.paymentMode || '',
         dueDate: cp.dueDate,
         paidDate: cp.paidDate,

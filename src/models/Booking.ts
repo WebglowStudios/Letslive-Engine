@@ -78,7 +78,27 @@ export interface IBooking extends Document {
   paymentStatus: 'pending' | 'partial' | 'paid' | 'refunded';
   paymentFinanceStatus: 'none' | 'pending_approval' | 'approved' | 'rejected';
   financeDetails?: { paidAmount?: number; mode: string; transactionId: string; remarks: string; requestedBy?: mongoose.Types.ObjectId };
-  bookingStatus: 'pending' | 'confirmed' | 'staff-confirmed' | 'vendor-confirmed' | 'ready-to-go' | 'in-progress' | 'completed' | 'cancelled';
+  bookingStatus: 'pending' | 'confirmed' | 'staff-confirmed' | 'vendor-confirmed' | 'ready-to-go' | 'in-progress' | 'completed' | 'cancelled' | 'eliminated';
+  cancellationRequest?: {
+    status: 'none' | 'otp_pending' | 'awaiting_approval' | 'approved' | 'rejected';
+    reason: string;
+    requestedBy?: mongoose.Types.ObjectId;
+    requestedAt?: Date;
+    otpCodeHash?: string;
+    otpExpiresAt?: Date;
+    otpVerifiedAt?: Date;
+    otpAttempts?: number;
+    refundBasePackageAmount?: number;
+    flightExcludedAmount?: number;
+    deductionPercentApplied?: number;
+    calculatedRefundAmount?: number;
+    issueAsCoins?: boolean;
+    coinValidityMonths?: number | null;
+    markEliminated?: boolean;
+    approvedBy?: mongoose.Types.ObjectId;
+    approvedAt?: Date;
+    rejectionReason?: string;
+  };
   bookingSource: 'online' | 'admin_manual';
   brand?: 'letslivetours';
   specialRequests?: string;
@@ -163,8 +183,32 @@ const bookingSchema = new Schema<IBooking>(
     },
     bookingStatus: {
       type: String,
-      enum: ['pending', 'confirmed', 'staff-confirmed', 'vendor-confirmed', 'ready-to-go', 'in-progress', 'completed', 'cancelled'],
+      enum: ['pending', 'confirmed', 'staff-confirmed', 'vendor-confirmed', 'ready-to-go', 'in-progress', 'completed', 'cancelled', 'eliminated'],
       default: 'pending',
+    },
+    cancellationRequest: {
+      status: {
+        type: String,
+        enum: ['none', 'otp_pending', 'awaiting_approval', 'approved', 'rejected'],
+        default: 'none',
+      },
+      reason: { type: String, default: '' },
+      requestedBy: { type: Schema.Types.ObjectId, ref: 'User' },
+      requestedAt: { type: Date },
+      otpCodeHash: { type: String },
+      otpExpiresAt: { type: Date },
+      otpVerifiedAt: { type: Date },
+      otpAttempts: { type: Number, default: 0 },
+      refundBasePackageAmount: { type: Number, default: 0 },
+      flightExcludedAmount: { type: Number, default: 0 },
+      deductionPercentApplied: { type: Number, default: 0 },
+      calculatedRefundAmount: { type: Number, default: 0 },
+      issueAsCoins: { type: Boolean, default: true },
+      coinValidityMonths: { type: Number, default: 18 },
+      markEliminated: { type: Boolean, default: true },
+      approvedBy: { type: Schema.Types.ObjectId, ref: 'User' },
+      approvedAt: { type: Date },
+      rejectionReason: { type: String, default: '' },
     },
     specialRequests: { type: String },
     bookingSource: {

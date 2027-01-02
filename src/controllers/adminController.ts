@@ -23,7 +23,7 @@ export const getDashboardStats = asyncHandler(async (_req: Request, res: Respons
     newEnquiries,
     totalSubscribers,
   ] = await Promise.all([
-    Booking.countDocuments(),
+    Booking.countDocuments({ bookingStatus: { $nin: ['cancelled', 'eliminated'] } }),
     User.countDocuments({ role: 'user' }),
     Package.countDocuments({ isActive: true }),
     Destination.countDocuments({ isActive: true }),
@@ -37,6 +37,7 @@ export const getDashboardStats = asyncHandler(async (_req: Request, res: Respons
   const revenueResult = await Booking.aggregate([
     {
       $match: {
+        bookingStatus: { $nin: ['cancelled', 'eliminated'] },
         $or: [
           { bookingStatus: { $in: ['confirmed', 'completed', 'staff-confirmed', 'vendor-confirmed', 'ready-to-go', 'in-progress'] } },
           { paymentStatus: { $in: ['paid', 'partial'] } },

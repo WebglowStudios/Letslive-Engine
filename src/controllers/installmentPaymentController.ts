@@ -4,10 +4,10 @@ import { AppError } from '../middleware/errorHandler.js';
 import crypto from 'crypto';
 import CustomerPayment from '../models/CustomerPayment.js';
 import Operation from '../models/Operation.js';
-import Booking from '../models/Booking.js';
 import { getRazorpay } from './paymentController.js';
 import { env } from '../config/env.js';
-import { syncMicroOperationAndEnquiryOnPayment } from '../utils/installmentSyncHelper.js';
+import { applySuccessfulInstallmentPayment } from '../utils/installmentSyncHelper.js';
+import { computeActiveBalance, expireDueCoinLots } from '../services/coinService.js';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // GET /api/operations/payments/:paymentId/details
@@ -19,6 +19,9 @@ export const getInstallmentDetails = asyncHandler(async (req: Request, res: Resp
     populate: { path: 'package', select: 'name' },
   });
   if (!payment) throw new AppError('Payment not found', 404);
+  if (payment.status === 'cancelled') {
+    throw new AppError('This installment has been cancelled', 400);
+  }
 
   const op = payment.operation as unknown as {
     _id: string;
@@ -69,10 +72,14 @@ export const getInstallmentDetails = asyncHandler(async (req: Request, res: Resp
 
 // ─────────────────────────────────────────────────────────────────────────────
 // POST /api/operations/payments/:paymentId/create-order
+// Supports Razorpay-only, Split Coins + Razorpay, or 100% Coin Payment
 // ─────────────────────────────────────────────────────────────────────────────
 export const createInstallmentOrder = asyncHandler(async (req: Request, res: Response) => {
   const payment = await CustomerPayment.findById(req.params.paymentId);
   if (!payment) throw new AppError('Payment not found', 404);
+  if (payment.status === 'cancelled') {
+    throw new AppError('This installment has been cancelled', 400);
+  }
 
   const pendingFinanceAmount =
     payment.financeStatus === 'pending_approval'
@@ -88,11 +95,11 @@ export const createInstallmentOrder = asyncHandler(async (req: Request, res: Res
     );
   }
 
-  const { customAmount } = req.body;
+  const { customAmount, coinsToUse } = req.body as { customAmount?: number; coinsToUse?: number };
   let finalAmount = amountDue;
 
-  if (customAmount) {
-    const parsedAmount = Number(customAmount);
+  if (customAmount !== undefined && customAmount !== null && String(customAmount) !== '') {
+    const parsedAmount = Math.round(Number(customAmount));
     if (isNaN(parsedAmount) || parsedAmount <= 0) {
       throw new AppError('Custom amount must be a valid positive number', 400);
     }
@@ -102,8 +109,57 @@ export const createInstallmentOrder = asyncHandler(async (req: Request, res: Res
     finalAmount = parsedAmount;
   }
 
+  let validatedCoins = Math.max(0, Math.round(Number(coinsToUse) || 0));
+  if (validatedCoins > 0) {
+    if (!req.user) {
+      throw new AppError("Please sign in to your LetsLive account to apply Let's Live Coins", 401);
+    }
+    if (validatedCoins > finalAmount) {
+      validatedCoins = finalAmount;
+    }
+    await expireDueCoinLots(req.user._id);
+    const activeBalance = await computeActiveBalance(req.user._id);
+    if (validatedCoins > activeBalance) {
+      throw new AppError(
+        `Insufficient Let's Live Coins balance (Available: ₹${activeBalance.toLocaleString('en-IN')})`,
+        400
+      );
+    }
+  }
+
+  const gatewayAmount = finalAmount - validatedCoins;
+
+  // 100% Coin Payment — complete immediately with zero payment gateway fees
+  if (gatewayAmount === 0 && validatedCoins > 0) {
+    const coinResult = await applySuccessfulInstallmentPayment({
+      paymentId: String(payment._id),
+      cashINR: 0,
+      coinsINR: validatedCoins,
+      coinUserId: String(req.user!._id),
+    });
+
+    if (coinResult.notFound) throw new AppError('Payment not found', 404);
+    if (!coinResult.alreadyProcessed && coinResult.redeemedCoins <= 0) {
+      throw new AppError('Unable to redeem coins for this payment. Please check your wallet balance.', 400);
+    }
+
+    res.status(200).json({
+      status: 'success',
+      data: {
+        paymentMethod: 'coins_only',
+        completed: true,
+        coinsRedeemed: coinResult.redeemedCoins,
+        coinTransactionId: coinResult.coinTransactionId,
+        amount: 0,
+        currency: 'INR',
+        customerPayment: coinResult.payment,
+      },
+    });
+    return;
+  }
+
   const razorpay = getRazorpay();
-  const amountPaise = Math.round(finalAmount * 100);
+  const amountPaise = Math.round(gatewayAmount * 100);
 
   const options = {
     amount: amountPaise,
@@ -113,7 +169,14 @@ export const createInstallmentOrder = asyncHandler(async (req: Request, res: Res
       customerPaymentId: String(payment._id),
       bookingId: String(payment.booking || ''),
       milestone: payment.milestone,
-      baseAmount: String(finalAmount),
+      baseAmount: String(gatewayAmount),
+      ...(validatedCoins > 0
+        ? {
+            coinsToUse: String(validatedCoins),
+            coinUserId: String(req.user!._id),
+            totalSettled: String(finalAmount),
+          }
+        : {}),
     },
   };
 
@@ -122,8 +185,13 @@ export const createInstallmentOrder = asyncHandler(async (req: Request, res: Res
   res.status(200).json({
     status: 'success',
     data: {
+      paymentMethod: validatedCoins > 0 ? 'split' : 'razorpay',
+      completed: false,
       orderId: order.id,
       amount: order.amount,
+      gatewayAmount,
+      coinsToUse: validatedCoins,
+      totalSettled: finalAmount,
       currency: order.currency,
     },
   });
@@ -134,7 +202,7 @@ export const createInstallmentOrder = asyncHandler(async (req: Request, res: Res
 // ─────────────────────────────────────────────────────────────────────────────
 export const verifyInstallmentPayment = asyncHandler(async (req: Request, res: Response) => {
   const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body;
-  const paymentId = req.params.paymentId;
+  const paymentId = String(req.params.paymentId || '');
 
   if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
     throw new AppError('Incomplete payment details', 400);
@@ -151,11 +219,9 @@ export const verifyInstallmentPayment = asyncHandler(async (req: Request, res: R
     throw new AppError('Payment verification failed — invalid signature', 400);
   }
 
-  // 2. Find CustomerPayment
   const payment = await CustomerPayment.findById(paymentId);
   if (!payment) throw new AppError('Payment not found', 404);
 
-  // Avoid duplicate verification
   if (payment.transactionId === razorpay_payment_id || payment.status === 'paid') {
     res.status(200).json({ status: 'success', message: 'Payment already verified', data: payment });
     return;
@@ -166,8 +232,11 @@ export const verifyInstallmentPayment = asyncHandler(async (req: Request, res: R
     razorpay.payments.fetch(razorpay_payment_id),
     razorpay_order_id ? razorpay.orders.fetch(razorpay_order_id).catch(() => null) : null,
   ]);
+  const orderCpId = rzpOrder?.notes?.customerPaymentId || rzpPayment?.notes?.customerPaymentId;
+  if (!orderCpId || String(orderCpId) !== String(paymentId)) {
+    throw new AppError('Payment does not belong to this installment', 400);
+  }
 
-  // Determine the true base amount intended to be paid (excluding customer-paid MDR / Razorpay convenience fees)
   let baseAmountINR: number | undefined;
   if (rzpOrder && rzpOrder.amount) {
     baseAmountINR = Math.round(Number(rzpOrder.amount) / 100);
@@ -177,78 +246,28 @@ export const verifyInstallmentPayment = asyncHandler(async (req: Request, res: R
   }
 
   const chargedINR = Math.round((rzpPayment.amount as number) / 100);
-  const remainingDue = Math.max(0, (payment.amount || 0) - (payment.paidAmount || 0));
-  if (remainingDue <= 0) {
-    res.status(200).json({ status: 'success', message: 'Installment already fully paid', data: payment });
-    return;
-  }
+  const cashINR = baseAmountINR ?? chargedINR;
+  const coinsINR = Number(rzpOrder?.notes?.coinsToUse || rzpPayment.notes?.coinsToUse || 0) || 0;
+  const coinUserId = (rzpOrder?.notes?.coinUserId || rzpPayment.notes?.coinUserId || '') as string;
 
-  // Cap credited amount to remainingDue so concurrent/overage payments never push paidAmount above amount
-  const rawINR = baseAmountINR ?? chargedINR;
-  const amountINR = Math.min(rawINR, remainingDue);
+  const result = await applySuccessfulInstallmentPayment({
+    paymentId,
+    razorpayPaymentId: razorpay_payment_id,
+    razorpayOrderId: razorpay_order_id,
+    cashINR,
+    coinsINR,
+    coinUserId: coinUserId || undefined,
+  });
 
-  // 3. Atomically claim this transactionId on CustomerPayment to prevent webhook + verify double-credit
-  const claimedPayment = await CustomerPayment.findOneAndUpdate(
-    {
-      _id: payment._id,
-      transactionId: { $ne: razorpay_payment_id },
-      status: { $ne: 'paid' },
+  if (result.notFound) throw new AppError('Payment not found', 404);
+
+  res.status(200).json({
+    status: 'success',
+    message: result.alreadyProcessed ? 'Payment already verified' : 'Payment verified',
+    data: result.payment,
+    meta: {
+      redeemedCoins: result.redeemedCoins,
+      cashCredited: result.cashCredited,
     },
-    {
-      $inc: { paidAmount: amountINR },
-      $set: {
-        paidDate: new Date(),
-        paymentMode: 'razorpay',
-        transactionId: razorpay_payment_id,
-        financeStatus: 'approved',
-      },
-    },
-    { new: true }
-  );
-
-  if (!claimedPayment) {
-    const latest = await CustomerPayment.findById(paymentId);
-    res.status(200).json({ status: 'success', message: 'Payment already verified', data: latest });
-    return;
-  }
-
-  claimedPayment.status = claimedPayment.paidAmount >= claimedPayment.amount ? 'paid' : 'partial';
-  await claimedPayment.save();
-
-  // 4. Update Booking atomically if linked
-  if (claimedPayment.booking) {
-    const updatedBooking = await Booking.findOneAndUpdate(
-      {
-        _id: claimedPayment.booking,
-        'paymentHistory.transactionId': { $ne: razorpay_payment_id },
-      },
-      {
-        $inc: { paidAmount: amountINR },
-        $push: {
-          paymentHistory: {
-            amount: amountINR,
-            method: 'razorpay',
-            transactionId: razorpay_payment_id,
-            date: new Date(),
-            status: 'success',
-          },
-        },
-      },
-      { new: true }
-    );
-    if (updatedBooking) {
-      updatedBooking.paymentStatus = updatedBooking.paidAmount >= updatedBooking.totalAmount ? 'paid' : 'partial';
-      if (updatedBooking.bookingStatus === 'pending') updatedBooking.bookingStatus = 'confirmed';
-      await updatedBooking.save();
-    }
-  } else if (claimedPayment.operation) {
-    await syncMicroOperationAndEnquiryOnPayment({
-      operationId: claimedPayment.operation,
-      creditedAmount: amountINR,
-      razorpayPaymentId: razorpay_payment_id,
-      milestone: claimedPayment.milestone,
-    });
-  }
-
-  res.status(200).json({ status: 'success', data: claimedPayment });
+  });
 });

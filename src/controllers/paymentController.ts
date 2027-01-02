@@ -9,6 +9,7 @@ import Package from '../models/Package.js';
 import User from '../models/User.js';
 import { sendBookingConfirmation, sendAdminNewBooking } from '../services/emailService.js';
 import { applySuccessfulBookingPayment, buildGroupBookingSummary } from '../utils/customBookingHelper.js';
+import { computeActiveBalance, expireDueCoinLots } from '../services/coinService.js';
 
 // Lazily initialise Razorpay so the server doesn't crash on boot if keys are missing
 export function getRazorpay(): Razorpay {
@@ -31,11 +32,12 @@ export function getRazorpay(): Razorpay {
 //   - 'balance' → charge the outstanding balance (totalAmount - paidAmount)
 // ─────────────────────────────────────────────────────────────────────────────
 export const createOrder = asyncHandler(async (req: Request, res: Response) => {
-  const { bookingId, paymentType = 'full', customAmount, joinToken } = req.body as {
+  const { bookingId, paymentType = 'full', customAmount, joinToken, coinsToUse } = req.body as {
     bookingId: string;
     paymentType: 'full' | 'deposit' | 'balance';
     customAmount?: number;
     joinToken?: string;
+    coinsToUse?: number;
   };
 
   if (!bookingId) throw new AppError('bookingId is required', 400);
@@ -124,13 +126,92 @@ export const createOrder = asyncHandler(async (req: Request, res: Response) => {
     throw new AppError('Charge amount must be greater than zero', 400);
   }
 
+  let validatedCoins = Math.max(0, Math.round(Number(coinsToUse) || 0));
+  if (validatedCoins > 0) {
+    if (validatedCoins > chargeAmount) validatedCoins = chargeAmount;
+    await expireDueCoinLots(req.user!._id);
+    const activeBal = await computeActiveBalance(req.user!._id);
+    if (validatedCoins > activeBal) {
+      throw new AppError(
+        `Insufficient Let's Live Coins balance (Available: ₹${activeBal.toLocaleString('en-IN')})`,
+        400
+      );
+    }
+  }
+
+  const gatewayAmount = chargeAmount - validatedCoins;
+
+  // 100% Coin Payment — instant completion, zero Razorpay gateway fees
+  if (gatewayAmount === 0 && validatedCoins > 0) {
+    const populatedBooking = await Booking.findById(booking._id).populate('package').populate('user');
+    const targetBooking = populatedBooking || booking;
+    const coinRes = await applySuccessfulBookingPayment({
+      booking: targetBooking,
+      amountINR: 0,
+      coinsINR: validatedCoins,
+      coinUserId: String(req.user!._id),
+      coinIdempotencyKey: `bk_full:${booking._id}:paid_${Math.round(targetBooking.paidAmount || booking.paidAmount || 0)}:${validatedCoins}`,
+      joinToken,
+    });
+
+    if (!coinRes.alreadyProcessed && (coinRes.justConfirmed || coinRes.appliedJoiner)) {
+      const pkgDoc = targetBooking.package as unknown as { _id: string; name?: string };
+      const usrDoc = targetBooking.user as unknown as { firstName?: string; lastName?: string; email?: string };
+      const travellers = targetBooking.travellers as { adults?: number; children?: number };
+      const adults = travellers?.adults || 1;
+      const children = travellers?.children || 0;
+      const recipientEmail = coinRes.payerEmail || usrDoc?.email;
+      const recipientFirstName = coinRes.appliedJoiner?.primaryTraveller?.firstName || usrDoc?.firstName || 'Customer';
+      const customerName = coinRes.payerName || `${usrDoc?.firstName || ''} ${usrDoc?.lastName || ''}`.trim() || 'Customer';
+
+      if (recipientEmail) {
+        sendBookingConfirmation(recipientEmail, recipientFirstName, {
+          bookingId: targetBooking.bookingId || String(targetBooking._id),
+          packageName: pkgDoc?.name || 'Package',
+          travelDate: targetBooking.travelDate
+            ? new Date(targetBooking.travelDate).toLocaleDateString('en-IN', { day: 'numeric', month: 'long', year: 'numeric' })
+            : 'TBD',
+          amount: coinRes.creditedAmount || targetBooking.totalAmount,
+          travellers: `${adults} Adult${adults > 1 ? 's' : ''}${children ? `, ${children} Child${children > 1 ? 'ren' : ''}` : ''}`,
+          brand: targetBooking.brand,
+        }).catch((err) => console.error('Failed to send booking confirmation:', err));
+      }
+
+      sendAdminNewBooking(
+        `${customerName} (100% Coins)`,
+        pkgDoc?.name || 'Package',
+        coinRes.creditedAmount || targetBooking.totalAmount,
+        targetBooking.travelDate
+          ? new Date(targetBooking.travelDate).toLocaleDateString('en-IN', { day: 'numeric', month: 'long', year: 'numeric' })
+          : 'TBD'
+      ).catch((err) => console.error('Failed to send admin booking notification:', err));
+    }
+
+    res.status(200).json({
+      status: 'success',
+      data: {
+        paymentMethod: 'coins_only',
+        completed: true,
+        bookingId: String(targetBooking._id),
+        internalBookingId: targetBooking.bookingId,
+        paidAmount: coinRes.booking.paidAmount,
+        totalAmount: coinRes.booking.totalAmount,
+        paymentStatus: coinRes.booking.paymentStatus,
+        bookingStatus: coinRes.booking.bookingStatus,
+        coinsRedeemed: coinRes.coinsRedeemed,
+        coinTransactionId: coinRes.coinTransactionId,
+      },
+    });
+    return;
+  }
+
   const razorpay = getRazorpay();
 
   // Razorpay amounts are in paise (1 INR = 100 paise). Must be an integer.
   let order;
   try {
     order = await razorpay.orders.create({
-      amount: Math.round(chargeAmount * 100),
+      amount: Math.round(gatewayAmount * 100),
       currency: 'INR',
       receipt: `${receiptLabel}-${String(booking._id).slice(-8)}`,
       notes: {
@@ -138,7 +219,14 @@ export const createOrder = asyncHandler(async (req: Request, res: Response) => {
         internalBookingId: booking.bookingId || '',
         paymentType: receiptLabel,
         userId: String(req.user!._id),
-        baseAmount: String(chargeAmount),
+        baseAmount: String(gatewayAmount),
+        ...(validatedCoins > 0
+          ? {
+              coinsToUse: String(validatedCoins),
+              coinUserId: String(req.user!._id),
+              totalSettled: String(chargeAmount),
+            }
+          : {}),
         ...(joinToken ? { joinToken } : {}),
         ...(joiner?.intent ? { paymentIntent: joiner.intent } : {}),
         ...(joiner?.forTravellerName ? { forTravellerName: joiner.forTravellerName } : {}),
@@ -152,9 +240,14 @@ export const createOrder = asyncHandler(async (req: Request, res: Response) => {
   res.status(200).json({
     status: 'success',
     data: {
+      paymentMethod: validatedCoins > 0 ? 'split' : 'razorpay',
+      completed: false,
       orderId: order.id,
-      amount: chargeAmount,         // in INR for display
-      amountPaise: chargeAmount * 100,
+      amount: gatewayAmount,         // in INR for display
+      gatewayAmount,
+      coinsToUse: validatedCoins,
+      totalSettled: chargeAmount,
+      amountPaise: Math.round(gatewayAmount * 100),
       currency: 'INR',
       keyId: env.RAZORPAY_KEY_ID,
       bookingId: String(booking._id),
@@ -215,11 +308,34 @@ export const verifyPayment = asyncHandler(async (req: Request, res: Response) =>
     throw new AppError('Not authorised', 403);
   }
 
-  // 3. Apply payment & merge any staged co-traveller joiner atomically + idempotently
+  // 3. Read authoritative cash + coins split from Razorpay Order notes so client cannot tamper
+  let cashINR = Number(amount) || 0;
+  let coinsINR = 0;
+  let coinUserId = '';
+  try {
+    const razorpay = getRazorpay();
+    const order = await razorpay.orders.fetch(razorpay_order_id);
+    if (order?.notes?.bookingId && String(order.notes.bookingId) !== String(booking._id)) {
+      throw new AppError('Order does not match this booking', 400);
+    }
+    const orderCash = Number(order?.notes?.baseAmount) || Math.round((Number(order?.amount) || 0) / 100);
+    if (orderCash > 0) cashINR = orderCash;
+    coinsINR = Number(order?.notes?.coinsToUse || 0) || 0;
+    coinUserId = String(order?.notes?.coinUserId || '');
+  } catch (err) {
+    if (err instanceof AppError) throw err;
+    console.error('[verifyPayment] Could not verify Razorpay order:', err);
+    throw new AppError('Unable to verify Razorpay order details. Please try again.', 502);
+  }
+
+  // 4. Apply payment & merge any staged co-traveller joiner atomically + idempotently
   const result = await applySuccessfulBookingPayment({
     booking,
     razorpayPaymentId: razorpay_payment_id,
-    amountINR: amount,
+    razorpayOrderId: razorpay_order_id,
+    amountINR: cashINR,
+    coinsINR,
+    coinUserId: coinUserId || undefined,
     joinToken,
   });
 
@@ -478,7 +594,7 @@ export const generateBookingPayLink = asyncHandler(async (req: Request, res: Res
   if (!booking) {
     throw new AppError('Booking not found', 404);
   }
-  if (booking.bookingStatus === 'cancelled') {
+  if (['cancelled', 'eliminated'].includes(booking.bookingStatus)) {
     throw new AppError('Cannot generate payment link for a cancelled booking', 400);
   }
 
@@ -537,7 +653,7 @@ export const getPublicBookingPaymentDetails = asyncHandler(async (req: Request, 
   if (!booking || !verifyPayTokenMatch(booking.paymentLinkToken, token)) {
     throw new AppError('Invalid or expired payment link', 403);
   }
-  if (booking.bookingStatus === 'cancelled') {
+  if (['cancelled', 'eliminated'].includes(booking.bookingStatus)) {
     throw new AppError('This booking has been cancelled', 400);
   }
 
@@ -553,7 +669,7 @@ export const getPublicBookingPaymentDetails = asyncHandler(async (req: Request, 
 // ─────────────────────────────────────────────────────────────────────────────
 export const createPublicBookingOrder = asyncHandler(async (req: Request, res: Response) => {
   const bookingId = String(req.params.bookingId || '').trim();
-  const { token, customAmount } = req.body as { token?: string; customAmount?: number };
+  const { token, customAmount, coinsToUse } = req.body as { token?: string; customAmount?: number; coinsToUse?: number };
 
   if (!/^[a-fA-F0-9]{24}$/.test(bookingId) || !token) {
     throw new AppError('Invalid payment link', 400);
@@ -563,7 +679,7 @@ export const createPublicBookingOrder = asyncHandler(async (req: Request, res: R
   if (!booking || !verifyPayTokenMatch(booking.paymentLinkToken, String(token))) {
     throw new AppError('Invalid or expired payment link', 403);
   }
-  if (booking.bookingStatus === 'cancelled') {
+  if (['cancelled', 'eliminated'].includes(booking.bookingStatus)) {
     throw new AppError('This booking has been cancelled', 400);
   }
 
@@ -586,13 +702,84 @@ export const createPublicBookingOrder = asyncHandler(async (req: Request, res: R
     throw new AppError(`Payment amount must be between ₹1 and ₹${remainingAmount.toLocaleString('en-IN')}`, 400);
   }
 
-  const razorpay = getRazorpay();
+  let validatedCoins = Math.max(0, Math.round(Number(coinsToUse) || 0));
+  if (validatedCoins > 0) {
+    if (!req.user) {
+      throw new AppError("Please sign in to your LetsLive account to apply Let's Live Coins", 401);
+    }
+    if (validatedCoins > chargeAmount) validatedCoins = chargeAmount;
+    await expireDueCoinLots(req.user._id);
+    const activeBal = await computeActiveBalance(req.user._id);
+    if (validatedCoins > activeBal) {
+      throw new AppError(
+        `Insufficient Let's Live Coins balance (Available: ₹${activeBal.toLocaleString('en-IN')})`,
+        400
+      );
+    }
+  }
+
+  const gatewayAmount = chargeAmount - validatedCoins;
   const paymentType = chargeAmount >= remainingAmount ? 'full' : 'deposit';
+
+  // 100% Coin Payment — complete immediately with zero payment gateway fees
+  if (gatewayAmount === 0 && validatedCoins > 0) {
+    const populatedBooking = await Booking.findById(booking._id).populate('package').populate('user');
+    const target = populatedBooking || booking;
+    const coinRes = await applySuccessfulBookingPayment({
+      booking: target,
+      amountINR: 0,
+      coinsINR: validatedCoins,
+      coinUserId: String(req.user!._id),
+      coinIdempotencyKey: `pubbk_full:${booking._id}:paid_${Math.round(target.paidAmount || booking.paidAmount || 0)}:${validatedCoins}`,
+    });
+
+    const nextRemaining = getBookingRemainingPayable(coinRes.booking || target);
+    if (!coinRes.alreadyProcessed) {
+      await Booking.findByIdAndUpdate(booking._id, { paymentLinkAmount: nextRemaining }).catch(() => {});
+    }
+
+    if (!coinRes.alreadyProcessed && coinRes.justConfirmed) {
+      const pkg = target.package as unknown as { _id: string; name: string };
+      const usr = target.user as unknown as { _id: string; firstName?: string; email?: string };
+      const travellers = target.travellers as { adults?: number; children?: number };
+      const adults = travellers?.adults || 1;
+      const children = travellers?.children || 0;
+      const recipientEmail = coinRes.payerEmail || usr?.email;
+      const recipientFirstName = target.primaryTraveller?.firstName || usr?.firstName || 'Customer';
+
+      if (recipientEmail) {
+        sendBookingConfirmation(recipientEmail, recipientFirstName, {
+          bookingId: target.bookingId || String(target._id),
+          packageName: pkg?.name || 'Package',
+          travelDate: target.travelDate
+            ? new Date(target.travelDate).toLocaleDateString('en-IN', { day: 'numeric', month: 'long', year: 'numeric' })
+            : 'TBD',
+          amount: coinRes.creditedAmount || target.totalAmount,
+          travellers: `${adults} Adult${adults > 1 ? 's' : ''}${children ? `, ${children} Child${children > 1 ? 'ren' : ''}` : ''}`,
+          brand: target.brand,
+        }).catch((err) => console.error('Failed to send booking confirmation:', err));
+      }
+    }
+
+    res.status(200).json({
+      status: 'success',
+      data: {
+        paymentMethod: 'coins_only',
+        completed: true,
+        coinsRedeemed: coinRes.coinsRedeemed,
+        coinTransactionId: coinRes.coinTransactionId,
+        summary: getBookingPaySummary(coinRes.booking || target),
+      },
+    });
+    return;
+  }
+
+  const razorpay = getRazorpay();
 
   let order;
   try {
     order = await razorpay.orders.create({
-      amount: Math.round(chargeAmount * 100),
+      amount: Math.round(gatewayAmount * 100),
       currency: 'INR',
       receipt: `paylink-${String(booking._id).slice(-8)}`,
       notes: {
@@ -600,7 +787,14 @@ export const createPublicBookingOrder = asyncHandler(async (req: Request, res: R
         internalBookingId: booking.bookingId || '',
         paymentType,
         source: 'public_pay_link',
-        baseAmount: String(chargeAmount),
+        baseAmount: String(gatewayAmount),
+        ...(validatedCoins > 0
+          ? {
+              coinsToUse: String(validatedCoins),
+              coinUserId: String(req.user!._id),
+              totalSettled: String(chargeAmount),
+            }
+          : {}),
       },
     });
   } catch (rzpErr) {
@@ -611,9 +805,14 @@ export const createPublicBookingOrder = asyncHandler(async (req: Request, res: R
   res.status(200).json({
     status: 'success',
     data: {
+      paymentMethod: validatedCoins > 0 ? 'split' : 'razorpay',
+      completed: false,
       orderId: order.id,
-      amount: chargeAmount,
-      amountPaise: Math.round(chargeAmount * 100),
+      amount: gatewayAmount,
+      gatewayAmount,
+      coinsToUse: validatedCoins,
+      totalSettled: chargeAmount,
+      amountPaise: Math.round(gatewayAmount * 100),
       currency: 'INR',
       keyId: env.RAZORPAY_KEY_ID,
       bookingId: String(booking._id),
@@ -662,8 +861,10 @@ export const verifyPublicBookingPayment = asyncHandler(async (req: Request, res:
     throw new AppError('Invalid or expired payment link', 403);
   }
 
-  // Fetch authoritative amount from Razorpay order to prevent client tampering
+  // Fetch authoritative amount + coinsToUse from Razorpay order to prevent client tampering
   let verifiedAmountINR = Number(amount) || 0;
+  let coinsINR = 0;
+  let coinUserId = '';
   try {
     const razorpay = getRazorpay();
     const order = await razorpay.orders.fetch(razorpay_order_id);
@@ -674,9 +875,12 @@ export const verifyPublicBookingPayment = asyncHandler(async (req: Request, res:
     if (orderAmountINR > 0) {
       verifiedAmountINR = orderAmountINR;
     }
+    coinsINR = Number(order?.notes?.coinsToUse || 0) || 0;
+    coinUserId = String(order?.notes?.coinUserId || '');
   } catch (err) {
     if (err instanceof AppError) throw err;
-    console.warn('[verifyPublicBookingPayment] Could not fetch Razorpay order; falling back to verified request amount', err);
+    console.error('[verifyPublicBookingPayment] Could not verify Razorpay order:', err);
+    throw new AppError('Unable to verify Razorpay order details. Please try again.', 502);
   }
 
   if (!verifiedAmountINR || verifiedAmountINR <= 0) {
@@ -686,7 +890,10 @@ export const verifyPublicBookingPayment = asyncHandler(async (req: Request, res:
   const result = await applySuccessfulBookingPayment({
     booking,
     razorpayPaymentId: razorpay_payment_id,
+    razorpayOrderId: razorpay_order_id,
     amountINR: verifiedAmountINR,
+    coinsINR,
+    coinUserId: coinUserId || undefined,
   });
 
   // Update paymentLinkAmount to the updated remaining balance so reloading

@@ -384,16 +384,20 @@ export const getUserPerformance = asyncHandler(async (req: Request, res: Respons
     )
   ).map((bid) => new mongoose.Types.ObjectId(bid));
 
-  // Query confirmed Bookings (for manual booking detection + unlinked manual bookings) & CustomerPayments (for manual payments)
+  // Query confirmed Bookings (for manual booking detection + unlinked manual bookings) & CustomerPayments (for manual/coin breakdown)
   const isOnlineMethod = (m?: string) => {
     const norm = String(m || '').trim().toLowerCase();
     return norm === 'razorpay' || norm === 'razorpay_link' || norm === 'online';
+  };
+  const isCoinMethod = (m?: string) => {
+    const norm = String(m || '').trim().toLowerCase();
+    return norm === 'coins' || norm === 'letslive_coins';
   };
 
   const enquiryIdsForUser = await Enquiry.find({ assignedTo: userId }).distinct('_id');
   const [linkedBookingsDocs, unlinkedManualBookingsCount, periodCustomerPayments] = await Promise.all([
     linkedBookingIds.length > 0
-      ? Booking.find({ _id: { $in: linkedBookingIds }, bookingStatus: { $ne: 'cancelled' } })
+      ? Booking.find({ _id: { $in: linkedBookingIds }, bookingStatus: { $nin: ['cancelled', 'eliminated'] } })
           .select('_id bookingSource paymentStatus bookingStatus paidAmount paymentFinanceStatus paymentHistory')
           .lean()
       : Promise.resolve([] as any[]),
@@ -421,32 +425,52 @@ export const getUserPerformance = asyncHandler(async (req: Request, res: Respons
   const linkedBookingMap = new Map<string, any>();
   linkedBookingsDocs.forEach((b: any) => linkedBookingMap.set(String(b._id), b));
 
-  // Track which operations have at least one approved manual/offline payment
+  // Track which operations have at least one approved manual/offline payment vs Coin rebooking payments
   const opsWithManualPayment = new Set<string>();
   let manualPaymentsAmount = 0;
   let manualPaymentsCount = 0;
+  let coinsRedeemedAmount = 0;
+  let coinsPaymentsCount = 0;
+  const opsCoveredByCp = new Set<string>();
   const bookingIdsCoveredByCp = new Set<string>();
 
   for (const cp of periodCustomerPayments) {
+    if (cp.operation) opsCoveredByCp.add(String(cp.operation));
     if (cp.booking) bookingIdsCoveredByCp.add(String(cp.booking));
-    if (!isOnlineMethod(cp.paymentMode)) {
+    if (isCoinMethod(cp.paymentMode)) {
+      coinsRedeemedAmount += Number(cp.paidAmount) || 0;
+      coinsPaymentsCount += 1;
+    } else if (!isOnlineMethod(cp.paymentMode)) {
       opsWithManualPayment.add(String(cp.operation));
       manualPaymentsAmount += Number(cp.paidAmount) || 0;
       manualPaymentsCount += 1;
     }
   }
 
-  // Fallback for Booking.paymentHistory manual payments when CustomerPayment wasn't populated
+  for (const opDoc of salesDocs as any[]) {
+    if (opsCoveredByCp.has(String(opDoc._id))) {
+      if (opDoc.booking) bookingIdsCoveredByCp.add(String(opDoc.booking));
+      if (Array.isArray(opDoc.bookings)) {
+        opDoc.bookings.forEach((id: any) => bookingIdsCoveredByCp.add(String(id)));
+      }
+    }
+  }
+
+  // Fallback for Booking.paymentHistory payments when CustomerPayment wasn't populated
   for (const b of linkedBookingsDocs) {
     if (bookingIdsCoveredByCp.has(String(b._id))) continue;
-    const manualHist = (b.paymentHistory || []).filter(
-      (h: any) =>
-        (!h.status || ['paid', 'success'].includes(String(h.status).toLowerCase())) &&
-        !isOnlineMethod(h.method)
+    const validHist = (b.paymentHistory || []).filter(
+      (h: any) => !h.status || ['paid', 'success'].includes(String(h.status).toLowerCase())
     );
+    const manualHist = validHist.filter((h: any) => !isOnlineMethod(h.method) && !isCoinMethod(h.method));
+    const coinHist = validHist.filter((h: any) => isCoinMethod(h.method));
     if (manualHist.length > 0) {
       manualPaymentsCount += manualHist.length;
       manualPaymentsAmount += manualHist.reduce((s: number, h: any) => s + (Number(h.amount) || 0), 0);
+    }
+    if (coinHist.length > 0) {
+      coinsPaymentsCount += coinHist.length;
+      coinsRedeemedAmount += coinHist.reduce((s: number, h: any) => s + (Number(h.amount) || 0), 0);
     }
   }
 
@@ -707,6 +731,9 @@ export const getUserPerformance = asyncHandler(async (req: Request, res: Respons
       manualBookingsCount,
       manualPaymentsCount,
       manualPaymentsAmount,
+      coinsRedeemedAmount,
+      coinsPaymentsCount,
+      freshCashRevenue: Math.max(0, revenueGenerated - coinsRedeemedAmount),
       packageBookingsCount,
       microBookingsCount,
       microRevenue,

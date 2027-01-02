@@ -11,7 +11,7 @@ import { autoCreateOperationFromBooking, syncEnquiryOnBookingPaymentSuccess } fr
 import { sendBookingConfirmation, sendAdminNewBooking } from '../services/emailService.js';
 import { getRazorpay } from './paymentController.js';
 import { applySuccessfulBookingPayment } from '../utils/customBookingHelper.js';
-import { syncMicroOperationAndEnquiryOnPayment } from '../utils/installmentSyncHelper.js';
+import { applySuccessfulInstallmentPayment } from '../utils/installmentSyncHelper.js';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // POST /api/webhooks/razorpay
@@ -101,12 +101,22 @@ export async function razorpayWebhook(req: Request, res: Response): Promise<void
   const paymentLinkEntity = paymentLinkEntityWrapper?.entity as Record<string, unknown> | undefined;
 
   if (!entity && orderEntity) {
-    entity = orderEntity;
+    // order.paid may omit payload.payment.entity — resolve actual captured pay_... ID via Razorpay API
+    try {
+      const orderPayments: any = await getRazorpay().orders.fetchPayments(String(orderEntity.id));
+      const items: any[] = Array.isArray(orderPayments?.items) ? orderPayments.items : [];
+      const capturedPayment = items.find((p) => p?.status === 'captured') || items[0];
+      if (capturedPayment?.id) {
+        entity = capturedPayment as Record<string, unknown>;
+      }
+    } catch (err) {
+      console.error('[WEBHOOK] Could not resolve payment entity for order.paid:', err);
+    }
   }
 
   if (!entity) {
-    console.error('[WEBHOOK] Malformed payload — no payment.entity or order.entity');
-    res.status(200).json({ status: 'ok', message: 'Malformed payload ignored' });
+    console.warn('[WEBHOOK] No payment.entity available for event; skipping until payment.captured arrives');
+    res.status(200).json({ status: 'ok', message: 'No payment entity available; skipped' });
     return;
   }
 
@@ -149,16 +159,23 @@ export async function razorpayWebhook(req: Request, res: Response): Promise<void
     }
   }
 
-  // Fallback 2: If notes missing from payment, fetch from order
-  if (!bookingId && !customerPaymentId && razorpayOrderId) {
-    console.log(`[WEBHOOK] Missing notes in payment payload for order ${razorpayOrderId}. Fetching order from Razorpay API...`);
+  // Fallback 2: Fetch order from Razorpay API if target IDs OR split-payment coin notes are missing on payment.entity
+  const missingOrderNotes =
+    !bookingId ||
+    !customerPaymentId && !bookingId ||
+    (!notes?.coinsToUse && !notes?.coinUserId && !notes?.baseAmount);
+  if (razorpayOrderId && missingOrderNotes) {
+    console.log(`[WEBHOOK] Enriching notes from Razorpay order ${razorpayOrderId}...`);
     try {
       const razorpay = getRazorpay();
       const rzpOrder = await razorpay.orders.fetch(razorpayOrderId);
       if (rzpOrder && rzpOrder.notes) {
-        notes = { ...rzpOrder.notes, ...notes } as Record<string, string>;
-        bookingId = notes.bookingId;
-        customerPaymentId = notes.customerPaymentId;
+        notes = { ...notes, ...rzpOrder.notes } as Record<string, string>;
+        bookingId = bookingId || notes.bookingId;
+        customerPaymentId = customerPaymentId || notes.customerPaymentId;
+      }
+      if (!notes?.baseAmount && rzpOrder?.amount) {
+        amountINR = Math.round(Number(rzpOrder.amount) / 100);
       }
     } catch (fetchErr) {
       console.error(`[WEBHOOK] Failed to fetch order ${razorpayOrderId}:`, fetchErr);
@@ -201,108 +218,32 @@ export async function razorpayWebhook(req: Request, res: Response): Promise<void
 
   console.log(`[WEBHOOK] ${event} — paymentId: ${razorpayPaymentId}, bookingId: ${bookingId}, customerPaymentId: ${customerPaymentId}, amount: ₹${amountINR}, notes:`, JSON.stringify(notes));
 
+  const coinsToUse = Number(notes?.coinsToUse || 0) || 0;
+  const coinUserId = notes?.coinUserId || '';
+
   try {
     // ── 6. Handle Operation Installment Payment ────────────────────────────────
     if (customerPaymentId) {
-      const cp = await CustomerPayment.findById(customerPaymentId);
-      if (!cp) {
+      const instRes = await applySuccessfulInstallmentPayment({
+        paymentId: customerPaymentId,
+        razorpayPaymentId,
+        razorpayOrderId,
+        cashINR: amountINR,
+        coinsINR: coinsToUse,
+        coinUserId: coinUserId || undefined,
+      });
+
+      if (instRes.notFound) {
         console.error(`[WEBHOOK] CustomerPayment ${customerPaymentId} not found`);
         res.status(200).json({ status: 'ok', message: 'CustomerPayment not found' });
         return;
       }
-      
-      // Idempotency check for CustomerPayment (handles both paid AND partial installments + concurrent /verify)
-      const targetBookingId = bookingId || cp.booking;
-      if (cp.status === 'paid' || cp.transactionId === razorpayPaymentId) {
-        console.log(`[WEBHOOK] CustomerPayment ${customerPaymentId} already processed (${cp.transactionId}) — skipping (idempotent)`);
-        res.status(200).json({ status: 'ok', message: 'Already processed' });
-        return;
+
+      if (instRes.alreadyProcessed) {
+        console.log(`[WEBHOOK] CustomerPayment ${customerPaymentId} already processed — skipping (idempotent)`);
+      } else {
+        console.log(`[WEBHOOK] CustomerPayment ${customerPaymentId} credited ₹${instRes.cashCredited} cash + ₹${instRes.redeemedCoins} coins`);
       }
-
-      if (targetBookingId) {
-        const alreadyInBooking = await Booking.exists({
-          _id: targetBookingId,
-          'paymentHistory.transactionId': razorpayPaymentId,
-        });
-        if (alreadyInBooking) {
-          console.log(`[WEBHOOK] Payment ${razorpayPaymentId} already recorded on booking ${targetBookingId} — skipping (idempotent)`);
-          res.status(200).json({ status: 'ok', message: 'Already processed' });
-          return;
-        }
-      }
-
-      // Prevent MDR / duplicate payments from ever pushing paidAmount above cp.amount
-      const remainingDue = Math.max(0, (cp.amount || 0) - (cp.paidAmount || 0));
-      if (remainingDue <= 0) {
-        console.log(`[WEBHOOK] CustomerPayment ${customerPaymentId} has no remaining balance due — skipping`);
-        res.status(200).json({ status: 'ok', message: 'Already settled' });
-        return;
-      }
-      const creditedAmount = Math.min(amountINR, remainingDue);
-
-      // Atomically claim transactionId so concurrent webhook + verify calls cannot double-credit
-      const claimedCp = await CustomerPayment.findOneAndUpdate(
-        {
-          _id: cp._id,
-          transactionId: { $ne: razorpayPaymentId },
-          status: { $ne: 'paid' },
-        },
-        {
-          $inc: { paidAmount: creditedAmount },
-          $set: {
-            transactionId: razorpayPaymentId,
-            paymentMode: 'razorpay',
-            paidDate: new Date(),
-            financeStatus: 'approved',
-          },
-        },
-        { new: true }
-      );
-
-      if (!claimedCp) {
-        console.log(`[WEBHOOK] CustomerPayment ${customerPaymentId} claimed concurrently — skipping (idempotent)`);
-        res.status(200).json({ status: 'ok', message: 'Already processed' });
-        return;
-      }
-
-      claimedCp.status = claimedCp.paidAmount >= claimedCp.amount ? 'paid' : 'partial';
-      await claimedCp.save();
-
-      if (targetBookingId) {
-        const updatedBooking = await Booking.findOneAndUpdate(
-          {
-            _id: targetBookingId,
-            'paymentHistory.transactionId': { $ne: razorpayPaymentId },
-          },
-          {
-            $inc: { paidAmount: creditedAmount },
-            $push: {
-              paymentHistory: {
-                amount: creditedAmount,
-                method: 'razorpay',
-                transactionId: razorpayPaymentId,
-                date: new Date(),
-                status: 'success',
-              },
-            },
-          },
-          { new: true }
-        );
-        if (updatedBooking) {
-          updatedBooking.paymentStatus = updatedBooking.paidAmount >= updatedBooking.totalAmount ? 'paid' : 'partial';
-          if (updatedBooking.bookingStatus === 'pending') updatedBooking.bookingStatus = 'confirmed';
-          await updatedBooking.save();
-        }
-      } else if (claimedCp.operation) {
-        await syncMicroOperationAndEnquiryOnPayment({
-          operationId: claimedCp.operation,
-          creditedAmount,
-          razorpayPaymentId,
-          milestone: claimedCp.milestone,
-        });
-      }
-
-      console.log(`[WEBHOOK] CustomerPayment ${customerPaymentId} credited ₹${creditedAmount}`);
       res.status(200).json({ status: 'ok' });
       return;
     }
@@ -321,7 +262,10 @@ export async function razorpayWebhook(req: Request, res: Response): Promise<void
       const result = await applySuccessfulBookingPayment({
         booking,
         razorpayPaymentId,
+        razorpayOrderId,
         amountINR,
+        coinsINR: coinsToUse,
+        coinUserId: coinUserId || undefined,
         joinToken,
       });
 

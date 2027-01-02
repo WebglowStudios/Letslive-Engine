@@ -9,7 +9,7 @@ import Coupon from '../models/Coupon.js';
 import CustomerPayment from '../models/CustomerPayment.js';
 import { asyncHandler } from '../middleware/asyncHandler.js';
 import { AppError } from '../middleware/errorHandler.js';
-import { sendBookingConfirmation, sendAdminNewBooking, sendConversionCongrats, sendBookingCancelledUserEmail, sendBookingCancelledStaffEmail } from '../services/emailService.js';
+import { sendBookingConfirmation, sendAdminNewBooking, sendConversionCongrats, sendBookingCancelledUserEmail, sendBookingCancelledStaffEmail, sendCancellationOtpEmail, sendCancellationApprovalEmail } from '../services/emailService.js';
 import { logActivity } from '../utils/logActivity.js';
 import ActivityLog from '../models/ActivityLog.js';
 import { autoCreateOperationFromBooking } from '../utils/operationBuilder.js';
@@ -256,36 +256,54 @@ export const createBooking = asyncHandler(async (req: Request, res: Response) =>
 
   let discountAmount = 0;
   let appliedCouponCode = undefined;
+  let appliedCouponDoc: any = null;
 
-  if (req.body.couponCode) {
-    const coupon = await Coupon.findOne({ code: req.body.couponCode.toUpperCase(), isActive: true });
-    if (coupon) {
-      const now = new Date();
-      if (now >= coupon.validFrom && now <= coupon.validUntil) {
-        let isValid = true;
-        if (coupon.validPackages && coupon.validPackages.length > 0) {
-          if (!coupon.validPackages.some(id => id.toString() === String(pkg._id))) isValid = false;
-        }
-        if (coupon.minOrderValue && totalAmount < coupon.minOrderValue) isValid = false;
-        if (coupon.usageLimit && coupon.usedCount >= coupon.usageLimit) isValid = false;
-
-        if (isValid) {
-          if (coupon.type === 'percentage') {
-            discountAmount = (totalAmount * coupon.value) / 100;
-            if (coupon.maxDiscount && discountAmount > coupon.maxDiscount) discountAmount = coupon.maxDiscount;
-          } else {
-            discountAmount = coupon.value;
-          }
-          if (discountAmount > totalAmount) discountAmount = totalAmount;
-
-          totalAmount -= discountAmount;
-          appliedCouponCode = coupon.code;
-
-          coupon.usedCount += 1;
-          await coupon.save();
-        }
+  if (req.body.couponCode && String(req.body.couponCode).trim()) {
+    const cleanCouponCode = String(req.body.couponCode).trim().toUpperCase();
+    const coupon = await Coupon.findOne({
+      code: cleanCouponCode,
+      isActive: true,
+      approvalStatus: { $nin: ['pending_approval', 'rejected'] },
+    });
+    if (!coupon) {
+      throw new AppError('Invalid or inactive coupon code', 400);
+    }
+    const now = new Date();
+    if (now < coupon.validFrom || now > coupon.validUntil) {
+      throw new AppError('This coupon code has expired or is not active yet', 400);
+    }
+    if (coupon.assignedToUser || coupon.assignedToEmail) {
+      const buyerEmail = String(req.user?.email || req.body?.contactEmail || req.body?.primaryTraveller?.email || '').trim().toLowerCase();
+      const buyerId = req.user?._id ? String(req.user._id) : '';
+      const matchesUser = Boolean(coupon.assignedToUser && buyerId && String(coupon.assignedToUser) === buyerId);
+      const matchesEmail = Boolean(coupon.assignedToEmail && buyerEmail && coupon.assignedToEmail.toLowerCase() === buyerEmail);
+      if (!matchesUser && !matchesEmail) {
+        throw new AppError('This coupon code is assigned to a specific customer account', 403);
       }
     }
+    if (coupon.validPackages && coupon.validPackages.length > 0) {
+      if (!coupon.validPackages.some(id => id.toString() === String(pkg._id))) {
+        throw new AppError('This coupon is not valid for the selected package', 400);
+      }
+    }
+    if (coupon.minOrderValue && totalAmount < coupon.minOrderValue) {
+      throw new AppError(`Minimum booking amount of ₹${coupon.minOrderValue.toLocaleString('en-IN')} is required for this coupon`, 400);
+    }
+    if (coupon.usageLimit && coupon.usedCount >= coupon.usageLimit) {
+      throw new AppError('This coupon usage limit has been reached', 400);
+    }
+
+    if (coupon.type === 'percentage') {
+      discountAmount = (totalAmount * coupon.value) / 100;
+      if (coupon.maxDiscount && discountAmount > coupon.maxDiscount) discountAmount = coupon.maxDiscount;
+    } else {
+      discountAmount = coupon.value;
+    }
+    if (discountAmount > totalAmount) discountAmount = totalAmount;
+
+    totalAmount -= discountAmount;
+    appliedCouponCode = coupon.code;
+    appliedCouponDoc = coupon;
   }
 
   // If this is a shared Custom Itinerary link that already has an active Booking,
@@ -516,14 +534,29 @@ export const createBooking = asyncHandler(async (req: Request, res: Response) =>
   }
 
   // Clean up any stale unpaid abandoned online checkout drafts by this user for the same package
-  await Booking.deleteMany({
+  const draftFilter = {
     user: userId,
     package: pkg._id,
-    bookingSource: 'online',
-    bookingStatus: 'pending',
-    paymentStatus: 'pending',
+    bookingSource: 'online' as const,
+    bookingStatus: 'pending' as const,
+    paymentStatus: 'pending' as const,
     paidAmount: 0,
-  });
+  };
+  const staleCouponDrafts = await Booking.find({
+    ...draftFilter,
+    couponCode: { $exists: true, $type: 'string', $ne: '' },
+  })
+    .select('couponCode')
+    .lean();
+  for (const draft of staleCouponDrafts) {
+    if (draft.couponCode) {
+      await Coupon.updateOne(
+        { code: draft.couponCode, usedCount: { $gt: 0 } },
+        { $inc: { usedCount: -1 } }
+      ).catch(() => {});
+    }
+  }
+  await Booking.deleteMany(draftFilter);
 
   // Record the exact passenger counts added via the booking link
   const storedTravellers = { adults, children, infants };
@@ -540,6 +573,10 @@ export const createBooking = asyncHandler(async (req: Request, res: Response) =>
     couponCode: appliedCouponCode,
     discountAmount,
   });
+
+  if (appliedCouponDoc) {
+    await Coupon.updateOne({ _id: appliedCouponDoc._id }, { $inc: { usedCount: 1 } });
+  }
 
   // Link booking to the enquiry (so it shows in CRM with pending status),
   // but DO NOT mark converted or set conversionValue until payment is verified!
@@ -624,7 +661,7 @@ export const createManualBooking = asyncHandler(async (req: Request, res: Respon
     const existingSamePkg = await Booking.findOne({
       enquiry: enquiryId,
       package: packageId,
-      bookingStatus: { $ne: 'cancelled' },
+      bookingStatus: { $nin: ['cancelled', 'eliminated'] },
     }).select('bookingId bookingStatus paidAmount paymentFinanceStatus');
 
     if (existingSamePkg) {
@@ -826,6 +863,7 @@ export const createManualBooking = asyncHandler(async (req: Request, res: Respon
 export const getUserBookings = asyncHandler(async (req: Request, res: Response) => {
   const rawBookings = await Booking.find({
     user: req.user!._id,
+    bookingStatus: { $ne: 'eliminated' },
     // Hide abandoned unpaid online checkout drafts (paidAmount: 0, pending status & payment)
     // so dropped payment attempts never appear as duplicate bookings alongside real trips.
     $nor: [
@@ -1003,6 +1041,17 @@ export const getUserBookings = asyncHandler(async (req: Request, res: Response) 
             ? `/micro-booking/${m._id}?token=${m.publicToken}`
             : `/micro-booking/${m._id}`;
 
+          const mappedPaymentStatus =
+            totalBilled > 0
+              ? totalReceived >= totalBilled
+                ? 'paid'
+                : totalReceived > 0
+                  ? 'partial'
+                  : 'pending'
+              : ['booked', 'vendor-confirmed', 'ready-to-go', 'in-progress', 'completed'].includes(m.status)
+                ? 'paid'
+                : 'pending';
+
           return {
             _id: m._id,
             bookingId: m.operationId,
@@ -1023,6 +1072,7 @@ export const getUserBookings = asyncHandler(async (req: Request, res: Response) 
             status: mappedStatus,
             bookingStatus: mappedStatus,
             operationStatus: m.status || null,
+            paymentStatus: mappedPaymentStatus,
             isVendorConfirmed,
             totalAmount: totalBilled,
             paidAmount: totalReceived,
@@ -1545,15 +1595,15 @@ export const getAllBookings = asyncHandler(async (req: Request, res: Response) =
 
   if (statusParam && statusParam !== "all" && statusParam !== "all-active") {
     if (statusParam === "active") {
-      filter.bookingStatus = { $nin: ["pending", "cancelled"] };
+      filter.bookingStatus = { $nin: ["pending", "cancelled", "eliminated"] };
     } else if (statusParam.includes(",")) {
       filter.bookingStatus = { $in: statusParam.split(",").map((s) => s.trim()) };
     } else {
       filter.bookingStatus = statusParam;
     }
   } else if (!includeInactive) {
-    // Normally, exclude pending and cancelled bookings by default
-    filter.bookingStatus = { $nin: ["pending", "cancelled"] };
+    // Normally, exclude pending, cancelled, and eliminated bookings by default
+    filter.bookingStatus = { $nin: ["pending", "cancelled", "eliminated"] };
   }
 
   if (req.query.package) filter.package = req.query.package;
@@ -2055,5 +2105,271 @@ export const updateBookingTaxInvoice = asyncHandler(async (req: Request, res: Re
   }
 
   res.status(200).json({ status: 'success', data: booking.taxInvoice });
+});
+
+/**
+ * Computes package-only cancellation refund breakdown (excluding non-refundable flights
+ * when package cancellationConfig.excludeFlightFromRefund !== false).
+ */
+async function computeBookingCancellationRefund(
+  booking: any,
+  overrideDeductionPercent?: number,
+  overrideExcludeFlight?: boolean
+) {
+  const pkg = booking.package && typeof booking.package === 'object'
+    ? booking.package
+    : await Package.findById(booking.package).lean();
+
+  const paidAmount = Math.max(0, Number(booking.paidAmount) || 0);
+  const cfg = pkg?.cancellationConfig || {};
+  const deductionPercent =
+    overrideDeductionPercent !== undefined && !isNaN(Number(overrideDeductionPercent))
+      ? Math.max(0, Math.min(100, Number(overrideDeductionPercent)))
+      : Math.max(0, Math.min(100, Number(cfg.deductionPercent) || 0));
+  const excludeFlight =
+    overrideExcludeFlight !== undefined
+      ? Boolean(overrideExcludeFlight)
+      : cfg.excludeFlightFromRefund !== false;
+
+  let flightTotalSelling = 0;
+  if (excludeFlight) {
+    const pax = Math.max(
+      1,
+      (booking.travellers?.adults || 1) + (booking.travellers?.children || 0)
+    );
+    const unit = pkg?.priceUnit || 'person';
+    const mult = unit === 'group' || unit === 'family' ? 1 : unit === 'couple' ? Math.max(1, Math.ceil(pax / 2)) : pax;
+    const op = await Operation.findOne({
+      $or: [{ bookings: booking._id }, { booking: booking._id }],
+    })
+      .select('customPricing')
+      .lean();
+    if (op?.customPricing?.flightPrice && op.customPricing.flightPrice > 0) {
+      flightTotalSelling = Math.round(Number(op.customPricing.flightPrice) * mult) || 0;
+    } else if (pkg?.flightPrice && pkg.flightPrice > 0) {
+      flightTotalSelling = Number(pkg.flightPrice) * mult;
+    } else {
+      const OperationTransport = (await import('../models/OperationTransport.js')).default;
+      const opDoc = await Operation.findOne({ $or: [{ bookings: booking._id }, { booking: booking._id }] }).select('_id').lean();
+      if (opDoc) {
+        const flightItems = await OperationTransport.find({ operation: opDoc._id, type: 'flight' }).select('sellingPrice').lean();
+        flightTotalSelling = flightItems.reduce((s, t: any) => s + (Number(t.sellingPrice) || 0), 0);
+      }
+      if (flightTotalSelling <= 0) {
+        const flightCps = await CustomerPayment.find({
+          $or: [{ booking: booking._id }, ...(opDoc ? [{ operation: opDoc._id }] : [])],
+          category: 'flight',
+          status: { $ne: 'cancelled' },
+        })
+          .select('amount paidAmount')
+          .lean();
+        flightTotalSelling = flightCps.reduce((s, cp: any) => s + (Number(cp.amount) || Number(cp.paidAmount) || 0), 0);
+      }
+    }
+  }
+
+  const flightExcludedAmount = excludeFlight ? Math.min(paidAmount, Math.round(flightTotalSelling)) : 0;
+  const refundBasePackageAmount = Math.max(0, paidAmount - flightExcludedAmount);
+  const calculatedRefundAmount = Math.max(
+    0,
+    Math.round(refundBasePackageAmount * (1 - deductionPercent / 100))
+  );
+
+  return {
+    paidAmount,
+    flightExcludedAmount,
+    refundBasePackageAmount,
+    deductionPercentApplied: deductionPercent,
+    calculatedRefundAmount,
+    excludeFlightFromRefund: excludeFlight,
+  };
+}
+
+// @desc    Ops initiates cancellation with OTP & package-only refund calculation
+// @route   POST /api/bookings/:id/cancellation/initiate
+// @access  Staff+
+export const initiateBookingCancellation = asyncHandler(async (req: Request, res: Response) => {
+  const {
+    reason,
+    deductionPercent,
+    excludeFlightFromRefund,
+    issueAsCoins = true,
+    coinValidityMonths = 18,
+    markEliminated = true,
+  } = req.body;
+
+  if (!reason || !String(reason).trim()) {
+    throw new AppError('Cancellation reason is required', 400);
+  }
+
+  const booking = await Booking.findById(req.params.id)
+    .populate('user', 'firstName lastName email')
+    .populate('package', 'name priceUnit flightPrice cancellationConfig');
+  if (!booking) throw new AppError('Booking not found', 404);
+  if (['cancelled', 'eliminated'].includes(booking.bookingStatus)) {
+    throw new AppError('Booking is already cancelled or eliminated', 400);
+  }
+  if (booking.cancellationRequest?.status === 'awaiting_approval') {
+    throw new AppError('Cancellation is already OTP-verified and awaiting Admin approval', 400);
+  }
+
+  const breakdown = await computeBookingCancellationRefund(
+    booking,
+    deductionPercent,
+    excludeFlightFromRefund
+  );
+
+  const otp = String(crypto.randomInt(100000, 999999));
+  const otpCodeHash = crypto.createHash('sha256').update(otp).digest('hex');
+  const otpExpiresAt = new Date(Date.now() + 15 * 60 * 1000);
+
+  booking.cancellationRequest = {
+    status: 'otp_pending',
+    reason: String(reason).trim(),
+    requestedBy: req.user!._id as mongoose.Types.ObjectId,
+    requestedAt: new Date(),
+    otpCodeHash,
+    otpExpiresAt,
+    otpAttempts: 0,
+    refundBasePackageAmount: breakdown.refundBasePackageAmount,
+    flightExcludedAmount: breakdown.flightExcludedAmount,
+    deductionPercentApplied: breakdown.deductionPercentApplied,
+    calculatedRefundAmount: breakdown.calculatedRefundAmount,
+    issueAsCoins: Boolean(issueAsCoins),
+    coinValidityMonths: coinValidityMonths === null ? null : Number(coinValidityMonths) || 18,
+    markEliminated: Boolean(markEliminated),
+  };
+  await booking.save();
+
+  const admins = await User.find({ role: 'admin', isActive: true }).select('email').lean();
+  const recipients = Array.from(
+    new Set(
+      [
+        req.user?.email,
+        process.env.ADMIN_EMAIL,
+        ...admins.map((a) => a.email),
+      ]
+        .filter(Boolean)
+        .map((e) => String(e).trim())
+    )
+  );
+
+  const customerUser = booking.user as any;
+  const customerName = booking.primaryTraveller?.firstName
+    ? `${booking.primaryTraveller.firstName} ${booking.primaryTraveller.lastName || ''}`.trim()
+    : `${customerUser?.firstName || ''} ${customerUser?.lastName || ''}`.trim() || 'Customer';
+  const pkgName = (booking.package as any)?.name || 'Tour Package';
+  const refCode = booking.bookingId || String(booking._id).slice(-6).toUpperCase();
+
+  await sendCancellationOtpEmail({
+    recipients,
+    bookingId: refCode,
+    customerName,
+    packageName: pkgName,
+    otp,
+    reason: String(reason).trim(),
+    refundSummary: {
+      paidAmount: breakdown.paidAmount,
+      flightExcludedAmount: breakdown.flightExcludedAmount,
+      refundBasePackageAmount: breakdown.refundBasePackageAmount,
+      deductionPercentApplied: breakdown.deductionPercentApplied,
+      calculatedRefundAmount: breakdown.calculatedRefundAmount,
+      issueAsCoins: Boolean(issueAsCoins),
+    },
+    requestedByName: `${req.user?.firstName || ''} ${req.user?.lastName || ''}`.trim() || 'Ops Team',
+  });
+
+  res.status(200).json({
+    status: 'success',
+    message: `Cancellation OTP dispatched to ${recipients.join(', ')}`,
+    data: {
+      cancellationRequestStatus: booking.cancellationRequest.status,
+      otpExpiresAt,
+      recipients,
+      ...breakdown,
+    },
+  });
+});
+
+// @desc    Ops verifies Cancellation OTP -> sends approval request to Shubham / Admin
+// @route   POST /api/bookings/:id/cancellation/verify-otp
+// @access  Staff+
+export const verifyBookingCancellationOtp = asyncHandler(async (req: Request, res: Response) => {
+  const otp = String(req.body?.otp || '').trim();
+  if (!otp) throw new AppError('OTP is required', 400);
+
+  const booking = await Booking.findById(req.params.id)
+    .populate('user', 'firstName lastName email')
+    .populate('package', 'name');
+  if (!booking) throw new AppError('Booking not found', 404);
+
+  const cr = booking.cancellationRequest;
+  if (!cr || cr.status !== 'otp_pending' || !cr.otpCodeHash) {
+    throw new AppError('No pending OTP cancellation request on this booking', 400);
+  }
+  if (cr.otpExpiresAt && new Date(cr.otpExpiresAt).getTime() < Date.now()) {
+    throw new AppError('Cancellation OTP has expired. Please initiate a fresh cancellation request.', 400);
+  }
+
+  const providedHash = crypto.createHash('sha256').update(otp).digest('hex');
+  const providedBuf = Buffer.from(providedHash, 'hex');
+  const expectedBuf = Buffer.from(cr.otpCodeHash, 'hex');
+  const isOtpMatch =
+    providedBuf.length === expectedBuf.length &&
+    crypto.timingSafeEqual(providedBuf, expectedBuf);
+  if (!isOtpMatch) {
+    cr.otpAttempts = (cr.otpAttempts || 0) + 1;
+    if (cr.otpAttempts >= 5) {
+      cr.status = 'none';
+      cr.otpCodeHash = undefined;
+      cr.otpExpiresAt = undefined;
+      booking.markModified('cancellationRequest');
+      await booking.save();
+      throw new AppError('Too many invalid OTP attempts. Please initiate a fresh cancellation request.', 429);
+    }
+    booking.markModified('cancellationRequest');
+    await booking.save();
+    throw new AppError('Invalid cancellation OTP', 400);
+  }
+
+  cr.status = 'awaiting_approval';
+  cr.otpVerifiedAt = new Date();
+  cr.otpAttempts = 0;
+  cr.otpCodeHash = undefined;
+  booking.markModified('cancellationRequest');
+  await booking.save();
+
+  const admins = await User.find({ role: 'admin', isActive: true }).select('email').lean();
+  const recipients = Array.from(
+    new Set([process.env.ADMIN_EMAIL, ...admins.map((a) => a.email)].filter(Boolean).map((e) => String(e).trim()))
+  );
+  const customerUser = booking.user as any;
+  const customerName = booking.primaryTraveller?.firstName
+    ? `${booking.primaryTraveller.firstName} ${booking.primaryTraveller.lastName || ''}`.trim()
+    : `${customerUser?.firstName || ''} ${customerUser?.lastName || ''}`.trim() || 'Customer';
+  const refCode = booking.bookingId || String(booking._id).slice(-6).toUpperCase();
+
+  await sendCancellationApprovalEmail({
+    recipients,
+    bookingId: refCode,
+    customerName,
+    packageName: (booking.package as any)?.name || 'Tour Package',
+    reason: cr.reason,
+    refundSummary: {
+      paidAmount: booking.paidAmount || 0,
+      flightExcludedAmount: cr.flightExcludedAmount || 0,
+      refundBasePackageAmount: cr.refundBasePackageAmount || 0,
+      deductionPercentApplied: cr.deductionPercentApplied || 0,
+      calculatedRefundAmount: cr.calculatedRefundAmount || 0,
+      issueAsCoins: Boolean(cr.issueAsCoins),
+    },
+    requestedByName: `${req.user?.firstName || ''} ${req.user?.lastName || ''}`.trim() || 'Ops Team',
+  });
+
+  res.status(200).json({
+    status: 'success',
+    message: 'OTP verified. Cancellation approval email sent to Admin / Shubham.',
+    data: booking.cancellationRequest,
+  });
 });
 

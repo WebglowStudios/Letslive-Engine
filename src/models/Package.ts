@@ -149,6 +149,11 @@ export interface IPackage extends Document {
   paymentPolicy: string[];
   cancellationPolicy: string[];
   flightCancellationPolicy: string[];
+  cancellationConfig?: {
+    deductionPercent: number;
+    excludeFlightFromRefund: boolean;
+    refundMode?: 'coins' | 'cash' | 'choice';
+  };
   stays: IStay[];
   transfers: ITransfer[];
   activities: IActivity[];
@@ -283,6 +288,11 @@ const packageSchema = new Schema<IPackage>(
     paymentPolicy: [{ type: String }],
     cancellationPolicy: [{ type: String }],
     flightCancellationPolicy: [{ type: String }],
+    cancellationConfig: {
+      deductionPercent: { type: Number, default: 0, min: 0, max: 100 },
+      excludeFlightFromRefund: { type: Boolean, default: true },
+      refundMode: { type: String, enum: ['coins', 'cash', 'choice'], default: 'coins' },
+    },
     stays: [
       {
         name: { type: String },

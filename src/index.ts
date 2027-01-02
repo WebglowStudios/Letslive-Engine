@@ -39,7 +39,9 @@ import dayTemplateRoutes from './routes/dayTemplateRoutes.js';
 import approvalRoutes from './routes/approvals.js';
 import targetRoutes from './routes/targets.js';
 import universalSearchRoutes from './routes/universalSearch.js';
+import coinRoutes from './routes/coins.js';
 import Enquiry from './models/Enquiry.js';
+import { runCoinExpirySweep } from './services/coinService.js';
 
 const app = express();
 
@@ -206,6 +208,7 @@ app.use('/api/day-templates', dayTemplateRoutes);
 app.use('/api/approvals', approvalRoutes);
 app.use('/api/targets', targetRoutes);
 app.use('/api/universal-search', universalSearchRoutes);
+app.use('/api/coins', coinRoutes);
 // Note: /api/webhooks is mounted earlier (before express.json) — see above
 
 // Health check endpoint
@@ -287,5 +290,23 @@ cron.schedule('30 3 * * *', async () => {
     console.error('[CRON] Follow-up reminder failed:', err);
   }
 });
+
+// ─── Daily Let's Live Coins Expiry & Alert Cron ──────────────────────────────
+// Runs every day at 10:00 AM IST
+cron.schedule(
+  '0 10 * * *',
+  async () => {
+    console.log("[CRON] Running daily Let's Live Coins expiry & alert sweep...");
+    try {
+      const summary = await runCoinExpirySweep();
+      console.log(
+        `[CRON] Coins sweep complete — expiredLots: ${summary.expiredCount} (₹${summary.expiredCoins}), alertsSent: ${summary.alertsSent}`
+      );
+    } catch (err) {
+      console.error('[CRON] Coins sweep failed:', err);
+    }
+  },
+  { timezone: 'Asia/Kolkata' }
+);
 
 export default app;

@@ -9,7 +9,7 @@ import {
   createPublicBookingOrder,
   verifyPublicBookingPayment,
 } from '../controllers/paymentController.js';
-import { protect, staffOnly } from '../middleware/auth.js';
+import { protect, optionalProtect, staffOnly } from '../middleware/auth.js';
 
 const router = Router();
 
@@ -26,7 +26,7 @@ router.post('/booking-link/:bookingId', protect, staffOnly, generateBookingPayLi
 
 // Public token-verified — staff fills booking info, client reviews summary & pays
 router.get('/public-booking/:bookingId/details', getPublicBookingPaymentDetails);
-router.post('/public-booking/:bookingId/create-order', createPublicBookingOrder);
+router.post('/public-booking/:bookingId/create-order', optionalProtect, createPublicBookingOrder);
 router.post('/public-booking/:bookingId/verify', verifyPublicBookingPayment);
 
 export default router;

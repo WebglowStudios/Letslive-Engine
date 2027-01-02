@@ -610,3 +610,98 @@ export async function sendBookingCancelledStaffEmail(
     html,
   });
 }
+
+// ─── Cancellation OTP Verification Email (Ops & Founder) ─────────────────────
+export async function sendCancellationOtpEmail(params: {
+  recipients: string[];
+  bookingId: string;
+  customerName: string;
+  packageName: string;
+  otp: string;
+  reason: string;
+  refundSummary: {
+    paidAmount: number;
+    flightExcludedAmount: number;
+    refundBasePackageAmount: number;
+    deductionPercentApplied: number;
+    calculatedRefundAmount: number;
+    issueAsCoins: boolean;
+  };
+  requestedByName: string;
+}): Promise<void> {
+  const { recipients, bookingId, customerName, packageName, otp, reason, refundSummary, requestedByName } = params;
+  if (!recipients.length) return;
+
+  const html = wrapTemplate(`
+    <p style="margin:0 0 12px;font-size:20px;font-weight:700;color:#b45309;">Cancellation Verification OTP — ${bookingId}</p>
+    <p style="margin:0 0 16px;font-size:14px;color:#334155;line-height:1.6;">
+      <strong>${requestedByName}</strong> initiated cancellation for <strong>${customerName}</strong> (${packageName}).
+    </p>
+    <div style="background:#fffbeb;border:1px solid #f59e0b;border-radius:10px;padding:18px;text-align:center;margin:16px 0;">
+      <p style="margin:0;font-size:12px;color:#92400e;text-transform:uppercase;letter-spacing:1px;">Ops Cancellation OTP</p>
+      <p style="margin:6px 0 0;font-size:30px;font-weight:800;letter-spacing:6px;color:#0f172a;font-family:monospace;">${otp}</p>
+      <p style="margin:6px 0 0;font-size:11px;color:#78350f;">Valid for 15 minutes</p>
+    </div>
+    <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:14px;font-size:13px;color:#334155;">
+      <p style="margin:0 0 6px;"><strong>Reason:</strong> ${reason}</p>
+      <p style="margin:0 0 4px;">Paid Amount: Rs. ${refundSummary.paidAmount.toLocaleString('en-IN')}</p>
+      <p style="margin:0 0 4px;">Flight Excluded (Non-Refundable): Rs. ${refundSummary.flightExcludedAmount.toLocaleString('en-IN')}</p>
+      <p style="margin:0 0 4px;">Refundable Package Base: Rs. ${refundSummary.refundBasePackageAmount.toLocaleString('en-IN')}</p>
+      <p style="margin:0 0 4px;">Deduction Applied: ${refundSummary.deductionPercentApplied}%</p>
+      <p style="margin:6px 0 0;font-weight:700;color:#047857;">Estimated Package Refund${refundSummary.issueAsCoins ? ' (Let\'s Live Coins)' : ''}: Rs. ${refundSummary.calculatedRefundAmount.toLocaleString('en-IN')}</p>
+    </div>
+  `);
+
+  for (const to of recipients) {
+    await sendEmail({
+      to,
+      subject: `Cancellation OTP (${otp}) — ${bookingId} · ${customerName}`,
+      html,
+    }).catch(console.error);
+  }
+}
+
+// ─── Cancellation Approval Request Email to Founder (Shubham) ───────────────
+export async function sendCancellationApprovalEmail(params: {
+  recipients: string[];
+  bookingId: string;
+  customerName: string;
+  packageName: string;
+  reason: string;
+  refundSummary: {
+    paidAmount: number;
+    flightExcludedAmount: number;
+    refundBasePackageAmount: number;
+    deductionPercentApplied: number;
+    calculatedRefundAmount: number;
+    issueAsCoins: boolean;
+  };
+  requestedByName: string;
+}): Promise<void> {
+  const { recipients, bookingId, customerName, packageName, reason, refundSummary, requestedByName } = params;
+  if (!recipients.length) return;
+
+  const html = wrapTemplate(`
+    <p style="margin:0 0 12px;font-size:20px;font-weight:700;color:#dc2626;">Approval Required: Booking Cancellation (${bookingId})</p>
+    <p style="margin:0 0 16px;font-size:14px;color:#334155;line-height:1.6;">
+      Ops team (<strong>${requestedByName}</strong>) verified the cancellation OTP for <strong>${customerName}</strong> — <strong>${packageName}</strong>. Awaiting your approval in Finance Approvals.
+    </p>
+    <div style="background:#fef2f2;border:1px solid #fecaca;border-radius:8px;padding:14px;font-size:13px;color:#334155;margin-bottom:16px;">
+      <p style="margin:0 0 6px;"><strong>Reason:</strong> ${reason}</p>
+      <p style="margin:0 0 4px;">Paid Amount: Rs. ${refundSummary.paidAmount.toLocaleString('en-IN')}</p>
+      <p style="margin:0 0 4px;">Flight Excluded: Rs. ${refundSummary.flightExcludedAmount.toLocaleString('en-IN')}</p>
+      <p style="margin:0 0 4px;">Package Base: Rs. ${refundSummary.refundBasePackageAmount.toLocaleString('en-IN')}</p>
+      <p style="margin:0 0 4px;">Deduction %: ${refundSummary.deductionPercentApplied}%</p>
+      <p style="margin:6px 0 0;font-weight:700;color:#047857;">Final Refund${refundSummary.issueAsCoins ? " via Let's Live Coins" : ''}: Rs. ${refundSummary.calculatedRefundAmount.toLocaleString('en-IN')}</p>
+    </div>
+    <p style="margin:0;font-size:13px;color:#475569;">Please open <strong>Admin &gt; Finance Approvals &gt; Booking Cancellations</strong> to Approve or Reject.</p>
+  `);
+
+  for (const to of recipients) {
+    await sendEmail({
+      to,
+      subject: `Approve Booking Cancellation: ${bookingId} — ${customerName}`,
+      html,
+    }).catch(console.error);
+  }
+}

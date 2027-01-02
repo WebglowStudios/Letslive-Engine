@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { protect, requirePermission, managerOnly } from '../middleware/auth.js';
+import { protect, optionalProtect, requirePermission, managerOnly } from '../middleware/auth.js';
 import {
   getOperations, getOperationById, createOperation, createMicroOperation, updateMicroOperation, getPublicMicroOperation, updateOperation, updateOperationDates, deleteOperation, groupServices, ungroupServices, recalculateOperation, syncOperationPricing, importFromItinerary,
   addTransport, updateTransport, deleteTransport,
@@ -17,7 +17,7 @@ const router = Router();
 
 // Public Customer Installment & Micro Web View Endpoints (Must be before auth middleware)
 router.get('/public-payments/:paymentId/details', getInstallmentDetails);
-router.post('/public-payments/:paymentId/create-order', createInstallmentOrder);
+router.post('/public-payments/:paymentId/create-order', optionalProtect, createInstallmentOrder);
 router.post('/public-payments/:paymentId/verify', verifyInstallmentPayment);
 router.get('/public-micro/:id', getPublicMicroOperation);
 
